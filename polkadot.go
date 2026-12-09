@@ -81,6 +81,7 @@ func run() error {
 		return err
 	}
 	app.verbose = *verboseFlag
+	app.dryRun = *dryRunFlag
 
 	app.status(color.FgCyan, "Preparing...")
 	err = app.Prepare()
@@ -133,6 +134,9 @@ type Config struct {
 	Tags       TagMap     `yaml:"tags"`
 	Components []PathSpec `yaml:"components"`
 	Raw        *bool      `yaml:"raw"`
+	// CheckCommands runs (true) or skips (false) the check_command of rules;
+	// unset, a real run with such rules is refused.
+	CheckCommands *bool `yaml:"check_commands"`
 }
 
 // PathSpec is a file or directory reference in polkadot.yml (`entries`,
@@ -233,6 +237,7 @@ func NewApp(pwd string, configPath string, args []string, raw *bool) (*App, erro
 		if config.Raw != nil {
 			app.rawConcat = *config.Raw
 		}
+		app.checkCommands = config.CheckCommands
 	}
 	if raw != nil {
 		app.rawConcat = *raw
@@ -251,6 +256,8 @@ type App struct {
 	components      []PathSpec
 	polkaDirPaths   []string // components that exist, set by CheckComponents
 	verbose         bool
+	dryRun          bool  // -n: nothing is written
+	checkCommands   *bool // check_commands of polkadot.yml
 	// Load
 	entryTags   TagMap
 	tagConf     map[string]TagMap
@@ -314,6 +321,9 @@ func (a *App) Prepare() error {
 		return err
 	}
 	a.ruleConfMap = ruleConf
+	if err := a.checkCheckCommands(); err != nil {
+		return err
+	}
 
 	acceptedTags, rejectedTags, err := a.Expand()
 	if err != nil {
@@ -512,9 +522,10 @@ func (a *App) LoadRules() (map[string]WeaverRule, error) {
 				return nil, fmt.Errorf("%s: rule %q: invalid pattern %q: %w", confPath, k, v.Pat, err)
 			}
 			ruleConfMap[k] = WeaverRule{
-				Directories: v.Dirs,
-				Pattern:     pat,
-				Mode:        mode,
+				Directories:  v.Dirs,
+				Pattern:      pat,
+				Mode:         mode,
+				CheckCommand: v.CheckCommand,
 			}
 		}
 	}
@@ -532,9 +543,41 @@ func (a *App) Expand() (TagMap, TagMap, error) {
 	return acceptedTags, rejectedTags, nil
 }
 
+// checkCheckCommands makes running the check_command of rules, which come from
+// the component directories, an explicit choice in polkadot.yml. Unset, a
+// real run with such rules is refused; a dry run, which never runs them, only
+// gets a notice.
+func (a *App) checkCheckCommands() error {
+	if a.checkCommands != nil {
+		return nil
+	}
+	var targets []string
+	for target, rule := range a.ruleConfMap {
+		if len(rule.CheckCommand) > 0 {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.Sort(targets)
+	msg := fmt.Sprintf("rules for %s have check_command; set check_commands in %s to true to run them or false to skip them",
+		strings.Join(targets, ", "), configFileName)
+	if !a.dryRun {
+		return errors.New(msg)
+	}
+	a.infof("%s\n", msg)
+	return nil
+}
+
 func (a *App) Generate() error {
 	generator := Generator{NormalizeJoin: !a.rawConcat}
+	runChecks := a.checkCommands != nil && *a.checkCommands
 	for _, entry := range a.dotEntries {
+		if !runChecks && len(entry.Target.CheckCommand) > 0 {
+			a.logf("%s: check_command skipped (check_commands: false)\n", entry.Path())
+			entry.Target.CheckCommand = nil
+		}
 		if err := generator.Generate(entry, a.tagMap); err != nil {
 			return fmt.Errorf("generate %s: %w", entry.Path(), err)
 		}
@@ -748,16 +791,18 @@ type RulesConf map[string]WeaverEntry
 type Weaver struct{}
 
 type WeaverEntry struct {
-	Dir  string   `yaml:"dir"`
-	Dirs []string `yaml:"dirs"`
-	Pat  string   `yaml:"pat"`
-	Mode string   `yaml:"mode"`
+	Dir          string   `yaml:"dir"`
+	Dirs         []string `yaml:"dirs"`
+	Pat          string   `yaml:"pat"`
+	Mode         string   `yaml:"mode"`
+	CheckCommand []string `yaml:"check_command"` // argv, run without a shell
 }
 
 type WeaverRule struct {
-	Directories []string
-	Pattern     *regexp.Regexp
-	Mode        *int
+	Directories  []string
+	Pattern      *regexp.Regexp
+	Mode         *int
+	CheckCommand []string
 }
 
 type DotSource struct {
@@ -767,8 +812,9 @@ type DotSource struct {
 }
 
 type DotTarget struct {
-	Path string
-	Mode *int
+	Path         string
+	Mode         *int
+	CheckCommand []string
 }
 
 type DotEntry struct {
@@ -804,8 +850,9 @@ func (w *Weaver) Weave(polkaDirPaths []string, tagMap TagMap, ruleConfMap map[st
 		sources := mergeSourceArrayMap(sourceArrayMap)
 		sourcesMap[outFile] = sources
 		targetMap[outFile] = DotTarget{
-			Path: outFile,
-			Mode: ruleConf.Mode,
+			Path:         outFile,
+			Mode:         ruleConf.Mode,
+			CheckCommand: ruleConf.CheckCommand,
 		}
 	}
 	dotEntries := dotMapsToEntries(sourcesMap, targetMap)
@@ -1008,14 +1055,48 @@ func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 	if err := g.concatDots(&buf, dotEntry.Sources, tagMap); err != nil {
 		return err
 	}
-	return writeFileAtomic(outFilePath, buf.Bytes(), os.FileMode(mode))
+	var verify func(string) error
+	if len(dotEntry.Target.CheckCommand) > 0 {
+		verify = func(tmpPath string) error { return runCheck(dotEntry.Target.CheckCommand, tmpPath) }
+	}
+	return writeFileAtomic(outFilePath, buf.Bytes(), os.FileMode(mode), verify)
+}
+
+// runCheck runs the check_command of a rule, an argv run without a shell, on
+// the file at path. An argument that is exactly `{}` is replaced with path, as
+// in find -exec; if there is none, path is appended. A `{}` inside a longer
+// argument is left alone, so the path never becomes part of a script given to
+// `sh -c`, which should take it as "$1" instead.
+func runCheck(check []string, path string) error {
+	args := slices.Clone(check)
+	found := false
+	for i, arg := range args {
+		if arg == "{}" {
+			args[i] = path
+			found = true
+		}
+	}
+	if !found {
+		args = append(args, path)
+	}
+	output, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+	if err != nil {
+		msg := fmt.Sprintf("check_command %q: %v", check, err)
+		if trimmed := bytes.TrimRight(output, "\n"); len(trimmed) > 0 {
+			msg += "\n" + string(trimmed)
+		}
+		return errors.New(msg)
+	}
+	return nil
 }
 
 // writeFileAtomic writes content to a temporary file in the same directory and
 // renames it over path, so a failure never leaves a partially written file.
 // If path is a symlink, the file it points to is replaced and the link is kept.
 // The mode is applied exactly (regardless of umask), also to existing files.
-func writeFileAtomic(path string, content []byte, mode os.FileMode) (err error) {
+// A non-nil verify is called with the temporary file, which keeps the extension
+// of path, before the rename; if it fails, path is left untouched.
+func writeFileAtomic(path string, content []byte, mode os.FileMode, verify func(string) error) (err error) {
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
@@ -1023,7 +1104,7 @@ func writeFileAtomic(path string, content []byte, mode os.FileMode) (err error) 
 		}
 		path = resolved
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".polkadot-*")
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".polkadot-*-"+filepath.Base(path))
 	if err != nil {
 		return fmt.Errorf("create temp for %s: %w", path, err)
 	}
@@ -1042,6 +1123,11 @@ func writeFileAtomic(path string, content []byte, mode os.FileMode) (err error) 
 	}
 	if err = tmpFile.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", tmpPath, err)
+	}
+	if verify != nil {
+		if err = verify(tmpPath); err != nil {
+			return err
+		}
 	}
 	if err = os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename %s to %s: %w", tmpPath, path, err)

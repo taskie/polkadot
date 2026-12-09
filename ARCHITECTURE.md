@@ -67,6 +67,7 @@ components:     # component dirs, in override order (same forms as entries)
   - path: private
     optional: true
 raw: false      # same as -raw
+check_commands: true  # run (or, false, skip) the check_command of rules
 ```
 
 Unknown keys are rejected (`Decoder.KnownFields(true)`, plus a manual key check
@@ -140,8 +141,10 @@ missing `optional` component is skipped. The surviving paths become
   Child values follow the same rules as entry tags.
 - **`<dir>/rules.yml`** — `map[outputFile]WeaverEntry`. Each rule says which
   source subdirectories to scan (`dir` / `dirs`), a regexp `pat` selecting files,
-  and an optional octal `mode` for the generated file. Parsed into `WeaverRule`
-  (with a compiled `*regexp.Regexp` and a `*int` mode validated to `0..0777`).
+  an optional octal `mode` for the generated file, and an optional
+  `check_command` (an argv; a YAML list only, use `[sh, -c, ...]` for a shell).
+  Parsed into `WeaverRule` (with a compiled `*regexp.Regexp` and a `*int` mode
+  validated to `0..0777`).
 
 ### 2. Expand (`Expander`)
 
@@ -198,7 +201,18 @@ atomically (`writeFileAtomic`): a temporary file in the same directory gets the
 content and the rule's mode (default `0644`, applied exactly, also to existing
 files), then is renamed over the target. A failed write never leaves a partial
 dotfile. If the target is a symlink, the file it points to is replaced and the
-link is kept.
+link is kept. If the rule has a `check_command`, it runs (without a shell) on
+the temporary file before the rename (`runCheck`): an argument that is exactly
+`{}` is replaced by its path, otherwise the path is appended. A `{}` inside a
+longer argument is left alone, so the path never becomes shell code in
+`sh -c`. The temporary file is named `.polkadot-*-<target name>` to keep the
+extension. A failing check removes the temporary file, leaves the target
+untouched, and stops the run with the command's output. Since `rules.yml`
+comes from the components, checks run only when the root `polkadot.yml` sets
+`check_commands: true`; with `false`, `App.Generate` drops them (logged with
+`-v`). Unset, `checkCheckCommands` refuses a real run if any rule has a
+`check_command` and only warns in a dry run, so that a component cannot make
+polkadot run a command, nor have its checks skipped silently.
 
 - Fragments tagged `gtp` (the built-in "go-template" tag) are rendered through
   Go's `text/template` with `tagMap` as the data context.

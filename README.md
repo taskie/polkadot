@@ -55,7 +55,19 @@ arch:
   dir: /bash
   pat: \.sh$
   mode: "644"
+  check_command: [bash, -n, "{}"]  # optional: keep the old file if this fails
 ```
+
+`check_command` is an argv run without a shell on a temporary file holding the
+new content; polkadot stops without replacing the file if the command fails.
+An argument that is exactly `{}` is replaced with the file's path (as in
+`find -exec`); without one, the path is appended. For a shell, take the path as
+`"$1"` rather than pasting it into the script:
+`[sh, -c, 'zsh -n "$1" && grep -q compinit "$1"', sh]`.
+
+As `rules.yml` comes from the component directories, `check_command` runs only
+when `polkadot.yml` sets `check_commands: true`; `false` skips it. Left unset,
+a run with such rules is refused (a dry run, which never runs them, only warns).
 
 `common/paths.yml` resolves tag values by probing the system:
 
@@ -91,6 +103,7 @@ components:         # component dirs, later ones override earlier ones
   - path: private   # skipped if it does not exist
     optional: true
 raw: false          # same as -raw
+check_commands: true  # run the check_command of rules (false: skip them)
 ```
 
 ```sh

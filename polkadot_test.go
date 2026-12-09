@@ -2,13 +2,18 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func TestExpander(t *testing.T) {
@@ -642,6 +647,151 @@ func TestGenerator(t *testing.T) {
 	})
 }
 
+// TestHelperCheck is not a test: it is the check command run by
+// TestGeneratorCheck through the test binary. It fails when the file contains
+// "bad" and records the file name it was given.
+func TestHelperCheck(t *testing.T) {
+	if os.Getenv("POLKADOT_HELPER_CHECK") != "1" {
+		t.Skip("helper process")
+	}
+	args := flagArgs()
+	path := args[len(args)-1]
+	content, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if log := os.Getenv("POLKADOT_HELPER_LOG"); log != "" {
+		os.WriteFile(log, []byte(strings.Join(args, " ")), 0644)
+	}
+	if strings.Contains(string(content), "bad") {
+		fmt.Fprintf(os.Stderr, "%s: bad content\n", filepath.Base(path))
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// flagArgs returns the arguments after "--" in the command line.
+func flagArgs() []string {
+	for i, arg := range os.Args {
+		if arg == "--" {
+			return os.Args[i+1:]
+		}
+	}
+	return nil
+}
+
+func TestGeneratorCheck(t *testing.T) {
+	t.Setenv("POLKADOT_HELPER_CHECK", "1")
+	helper := []string{os.Args[0], "-test.run=^TestHelperCheck$", "--"}
+	g := Generator{NormalizeJoin: true}
+	generate := func(t *testing.T, out string, content string, check []string) error {
+		t.Helper()
+		src := filepath.Join(t.TempDir(), "a.conf")
+		writeFile(t, src, content)
+		entry := DotEntry{
+			Sources: []DotSource{{Name: "a.conf", Path: src, Tags: []string{}}},
+			Target:  DotTarget{Path: out, CheckCommand: check},
+		}
+		return g.Generate(entry, TagMap{})
+	}
+
+	t.Run("passing_check_writes_file", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "out.conf")
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		if err := generate(t, out, "good\n", append(slices.Clone(helper), "-x", "{}")); err != nil {
+			t.Fatal(err)
+		}
+		content, _ := os.ReadFile(out)
+		if string(content) != "good\n" {
+			t.Errorf("got %q, want %q", content, "good\n")
+		}
+		// {} is replaced with a temporary file in the same directory that keeps the extension.
+		args, _ := os.ReadFile(log)
+		fields := strings.Fields(string(args))
+		if len(fields) != 2 || fields[0] != "-x" || filepath.Dir(fields[1]) != dir || filepath.Ext(fields[1]) != ".conf" {
+			t.Errorf("check args = %q", args)
+		}
+	})
+
+	t.Run("placeholder_only_as_whole_argument", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		if err := generate(t, out, "good\n", append(slices.Clone(helper), "-x={}")); err != nil {
+			t.Fatal(err)
+		}
+		args, _ := os.ReadFile(log)
+		if fields := strings.Fields(string(args)); len(fields) != 2 || fields[0] != "-x={}" || filepath.Ext(fields[1]) != ".conf" {
+			t.Errorf("check args = %q, want -x={} kept and the path appended", args)
+		}
+	})
+
+	t.Run("sh_takes_the_path_as_an_argument", func(t *testing.T) {
+		if _, err := exec.LookPath("sh"); err != nil {
+			t.Skip(err)
+		}
+		// A directory name that would break the script if the path were pasted into it.
+		dir := filepath.Join(t.TempDir(), "a b;$(false)")
+		out := filepath.Join(dir, "out.conf")
+		check := []string{"sh", "-c", `grep -q good "$1"`, "sh"}
+		if err := generate(t, out, "good\n", check); err != nil {
+			t.Fatal(err)
+		}
+		if err := generate(t, out, "bad\n", check); err == nil {
+			t.Error("expected the check to fail")
+		}
+		if content, _ := os.ReadFile(out); string(content) != "good\n" {
+			t.Errorf("got %q, want %q", content, "good\n")
+		}
+	})
+
+	t.Run("path_is_appended_without_placeholder", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		if err := generate(t, out, "good\n", helper); err != nil {
+			t.Fatal(err)
+		}
+		args, _ := os.ReadFile(log)
+		if fields := strings.Fields(string(args)); len(fields) != 1 || filepath.Ext(fields[0]) != ".conf" {
+			t.Errorf("check args = %q", args)
+		}
+	})
+
+	t.Run("failing_check_keeps_existing_file", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "out.conf")
+		writeFile(t, out, "keep\n")
+		err := generate(t, out, "bad\n", helper)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "bad content") {
+			t.Errorf("error does not include the check output: %v", err)
+		}
+		content, _ := os.ReadFile(out)
+		if string(content) != "keep\n" {
+			t.Errorf("got %q, want %q", content, "keep\n")
+		}
+		if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+			t.Errorf("leftover files: %v", ents)
+		}
+	})
+
+	t.Run("missing_command_fails", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		if err := generate(t, out, "good\n", []string{"polkadot-no-such-command"}); err == nil {
+			t.Fatal("expected error")
+		}
+		if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("out was written: %v", err)
+		}
+	})
+}
+
 func writeFile(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -939,7 +1089,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "out")
 
-		if err := writeFileAtomic(out, []byte("new\n"), 0640); err != nil {
+		if err := writeFileAtomic(out, []byte("new\n"), 0640, nil); err != nil {
 			t.Fatal(err)
 		}
 		content, _ := os.ReadFile(out)
@@ -960,7 +1110,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		out := filepath.Join(dir, "out")
 		os.WriteFile(out, []byte("old content that is longer\n"), 0600)
 
-		if err := writeFileAtomic(out, []byte("new\n"), 0644); err != nil {
+		if err := writeFileAtomic(out, []byte("new\n"), 0644, nil); err != nil {
 			t.Fatal(err)
 		}
 		content, _ := os.ReadFile(out)
@@ -982,7 +1132,7 @@ func TestWriteFileAtomic(t *testing.T) {
 			t.Skip(err)
 		}
 
-		if err := writeFileAtomic(link, []byte("new\n"), 0644); err != nil {
+		if err := writeFileAtomic(link, []byte("new\n"), 0644, nil); err != nil {
 			t.Fatal(err)
 		}
 		if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
@@ -1003,7 +1153,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		os.Mkdir(target, 0755)
 		os.WriteFile(filepath.Join(target, "x"), nil, 0644)
 
-		if err := writeFileAtomic(target, []byte("new\n"), 0644); err == nil {
+		if err := writeFileAtomic(target, []byte("new\n"), 0644, nil); err == nil {
 			t.Fatal("expected error")
 		}
 		if names := listDir(t, dir); !reflect.DeepEqual(names, []string{"out", "target"}) {
@@ -1043,6 +1193,21 @@ func TestLoadRulesValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts_check_command_list", func(t *testing.T) {
+		rules, err := load(t, `
+a:
+  dir: d
+  pat: x
+  check_command: [sh, -c, 'zsh -n "$1"', sh, '{}']
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := rules["a"].CheckCommand, []string{"sh", "-c", `zsh -n "$1"`, "sh", "{}"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("check_command = %q, want %q", got, want)
+		}
+	})
+
 	for _, c := range []struct{ name, content string }{
 		{"unknown_field", "~/.x:\n  dir: d\n  pattern: x\n"},
 		{"missing_dir", "~/.x:\n  pat: x\n"},
@@ -1050,6 +1215,8 @@ func TestLoadRulesValidation(t *testing.T) {
 		{"mode_out_of_range", "~/.x:\n  dir: d\n  pat: x\n  mode: 1000\n"},
 		{"invalid_pattern", "~/.x:\n  dir: d\n  pat: '('\n"},
 		{"duplicate_key", "~/.x:\n  dir: d\n  pat: x\n~/.x:\n  dir: e\n  pat: y\n"},
+		{"check_command_string", "~/.x:\n  dir: d\n  pat: x\n  check_command: zsh -n {}\n"},
+		{"old_check_field", "~/.x:\n  dir: d\n  pat: x\n  check: [zsh, -n]\n"},
 	} {
 		t.Run("rejects_"+c.name, func(t *testing.T) {
 			if _, err := load(t, c.content); err == nil {
@@ -1297,4 +1464,83 @@ func TestCheckComponents(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckCommands(t *testing.T) {
+	t.Setenv("POLKADOT_HELPER_CHECK", "1")
+	check := []string{os.Args[0], "-test.run=^TestHelperCheck$", "--"}
+	// setup writes dotfiles whose rule for out has a check_command that fails
+	// on "bad" content, and a polkadot.yml with the given check_commands line.
+	setup := func(t *testing.T, checkCommands string) (root string, out string) {
+		t.Helper()
+		root = t.TempDir()
+		out = filepath.Join(root, "out.conf")
+		comp := filepath.Join(root, "common")
+		writeFile(t, filepath.Join(root, "polkadot.yml"), "entries: []\ncomponents: [common]\n"+checkCommands)
+		rules, _ := yaml.Marshal(map[string]any{
+			out: map[string]any{"dir": "dots", "pat": `\.conf$`, "check_command": check},
+		})
+		writeFile(t, filepath.Join(comp, "rules.yml"), string(rules))
+		writeFile(t, filepath.Join(comp, "dots", "a.conf"), "bad\n")
+		writeFile(t, out, "keep\n")
+		return root, out
+	}
+	run := func(t *testing.T, root string, dryRun bool) error {
+		t.Helper()
+		app, err := NewApp(root, "", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.dryRun = dryRun
+		if err := app.Prepare(); err != nil || dryRun {
+			return err
+		}
+		return app.Execute()
+	}
+	content := func(t *testing.T, path string) string {
+		t.Helper()
+		b, _ := os.ReadFile(path)
+		return string(b)
+	}
+
+	t.Run("unset_refuses_a_real_run", func(t *testing.T) {
+		root, out := setup(t, "")
+		err := run(t, root, false)
+		if err == nil || !strings.Contains(err.Error(), "check_commands") || !strings.Contains(err.Error(), out) {
+			t.Errorf("err = %v, want one naming %s and check_commands", err, out)
+		}
+		if got := content(t, out); got != "keep\n" {
+			t.Errorf("out = %q, want it untouched", got)
+		}
+	})
+
+	t.Run("unset_allows_a_dry_run", func(t *testing.T) {
+		root, out := setup(t, "")
+		if err := run(t, root, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := content(t, out); got != "keep\n" {
+			t.Errorf("out = %q, want it untouched", got)
+		}
+	})
+
+	t.Run("true_runs_the_check", func(t *testing.T) {
+		root, out := setup(t, "check_commands: true\n")
+		if err := run(t, root, false); err == nil || !strings.Contains(err.Error(), "bad content") {
+			t.Errorf("err = %v, want the check to fail", err)
+		}
+		if got := content(t, out); got != "keep\n" {
+			t.Errorf("out = %q, want it untouched", got)
+		}
+	})
+
+	t.Run("false_skips_the_check", func(t *testing.T) {
+		root, out := setup(t, "check_commands: false\n")
+		if err := run(t, root, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := content(t, out); got != "bad\n" {
+			t.Errorf("out = %q, want it written without the check", got)
+		}
+	})
 }
