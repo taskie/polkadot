@@ -40,8 +40,8 @@ dotfiles/
         └── 20-prompt_gtp.sh   # rendered as a Go template (`gtp` tag)
 ```
 
-`entry.yml` activates the tags for the current host (an empty value defaults to
-the key name):
+`entry.yml` activates the tags for the current host. An omitted (`null`) value
+defaults to the tag name; an explicitly empty string (`""`) stays empty:
 
 ```yaml
 linux:
@@ -100,7 +100,9 @@ polkadot -c ~/dotfiles/polkadot.yml -n
 For each output file, matching fragments are concatenated in sorted order; a
 fragment is included only when every tag encoded in its filename
 (`name_tag1_tag2.ext`) is active. Fragments tagged `gtp` are rendered with Go's
-`text/template`, receiving the resolved tag map as their data.
+`text/template`, receiving the resolved tag map as their data, so
+`{{if .linux}}` tests for an active tag. An undefined tag renders as an empty
+string, as does a tag set to `""`, which still activates matching fragments.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full pipeline.
 

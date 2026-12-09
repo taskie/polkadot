@@ -79,10 +79,10 @@ fields and duplicate keys. `rules.yml` additionally requires `dir`/`dirs` and
 
 ## Core data model
 
-Everything funnels into one **tag map** (`map[string]string`): tag name → value
-(usually a resolved path or an identifier). A fragment is included only if *all*
-the tags encoded in its filename are present in this map. Templated fragments
-additionally receive the tag map as their template context.
+Everything funnels into one **tag map** (`TagMap`, a `map[string]string`): tag
+name → value (usually a resolved path or an identifier). A fragment is included
+only if *all* the tags encoded in its filename are present in this map.
+Templated fragments additionally receive the tag map as their template context.
 
 The central in-memory state is the `App` struct, whose fields mirror the pipeline
 stages:
@@ -127,14 +127,17 @@ missing `optional` component is skipped. The surviving paths become
 `polkaDirPaths`, which every later stage iterates.
 
 - **entry files** (`entry.yml` in the dotfiles root, or the `entries` list of
-  `polkadot.yml`) — each a flat `map[string]string` of the tags this machine
+  `polkadot.yml`) — each a flat `TagMap` of the tags this machine
   should activate. A missing file is an error unless marked `optional`, in
   which case it is skipped. Files are merged in order, then inline `tags` from
-  `polkadot.yml` on top. An empty value defaults to the key itself. A
-  built-in `default: default` tag is always added.
+  `polkadot.yml` on top. `TagMap.UnmarshalYAML` gives an omitted or `null`
+  value the tag name itself (so `{{if .tag}}` holds in templates) and keeps an
+  explicitly empty string empty. A built-in `default: default` tag is always
+  added.
 - **`<dir>/tags.yml`** — a `map[tag]map[childTag]value`: declaring a tag pulls in
   its child tags. This forms the dependency graph expanded in stage 2. Loaded
   from every component dir; later dirs overwrite earlier definitions per tag.
+  Child values follow the same rules as entry tags.
 - **`<dir>/rules.yml`** — `map[outputFile]WeaverEntry`. Each rule says which
   source subdirectories to scan (`dir` / `dirs`), a regexp `pat` selecting files,
   and an optional octal `mode` for the generated file. Parsed into `WeaverRule`

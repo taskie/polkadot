@@ -104,11 +104,35 @@ func run() error {
 
 const configFileName = "polkadot.yml"
 
+// TagMap maps tag names to values. A tag is active whenever its key is
+// present, regardless of its value.
+type TagMap map[string]string
+
+// UnmarshalYAML gives an omitted or null value the tag name itself, so that
+// `{{if .tag}}` holds in templates, and keeps an explicitly empty string empty.
+func (tags *TagMap) UnmarshalYAML(node *yaml.Node) error {
+	// Decode through nullable strings to keep the scalar-to-string conversion
+	// while telling null apart from an explicitly empty string.
+	var values map[string]*string
+	if err := node.Decode(&values); err != nil {
+		return err
+	}
+	*tags = make(TagMap, len(values))
+	for key, value := range values {
+		if value == nil {
+			(*tags)[key] = key
+		} else {
+			(*tags)[key] = *value
+		}
+	}
+	return nil
+}
+
 type Config struct {
-	Entries    []PathSpec        `yaml:"entries"`
-	Tags       map[string]string `yaml:"tags"`
-	Components []PathSpec        `yaml:"components"`
-	Raw        *bool             `yaml:"raw"`
+	Entries    []PathSpec `yaml:"entries"`
+	Tags       TagMap     `yaml:"tags"`
+	Components []PathSpec `yaml:"components"`
+	Raw        *bool      `yaml:"raw"`
 }
 
 // PathSpec is a file or directory reference in polkadot.yml (`entries`,
@@ -223,17 +247,17 @@ type App struct {
 	configPath      string
 	dotfilesDirPath string
 	entries         []PathSpec
-	inlineTags      map[string]string
+	inlineTags      TagMap
 	components      []PathSpec
 	polkaDirPaths   []string // components that exist, set by CheckComponents
 	verbose         bool
 	// Load
-	entryTags   map[string]string
-	tagConf     map[string]map[string]string
+	entryTags   TagMap
+	tagConf     map[string]TagMap
 	ruleConfMap map[string]WeaverRule
 	// Expand
 	// Collect
-	tagMap map[string]string
+	tagMap TagMap
 	// Weave
 	dotEntries []DotEntry
 	// Generate
@@ -381,10 +405,10 @@ func (a *App) CheckComponents() error {
 	return nil
 }
 
-func (a *App) LoadEntry() (map[string]string, error) {
-	props := make(map[string]string)
+func (a *App) LoadEntry() (TagMap, error) {
+	props := make(TagMap)
 	for _, entry := range a.entries {
-		var subProps map[string]string
+		var subProps TagMap
 		err := loadYAML(entry.Path, &subProps)
 		if entry.Optional && errors.Is(err, fs.ErrNotExist) {
 			a.logf("skip optional entry file: %s\n", entry.Path)
@@ -400,17 +424,12 @@ func (a *App) LoadEntry() (map[string]string, error) {
 	for k, v := range a.inlineTags {
 		props[k] = v // overwrite
 	}
-	for k, v := range props {
-		if v == "" {
-			props[k] = k
-		}
-	}
 	return props, nil
 }
 
-func (a *App) Collect() (map[string]string, error) {
+func (a *App) Collect() (TagMap, error) {
 	collector := Collector{}
-	props := make(map[string]string)
+	props := make(TagMap)
 	for _, dirPath := range a.polkaDirPaths {
 		confPath := filepath.Join(dirPath, "paths.yml")
 		var pathsConf PathsConf
@@ -435,11 +454,11 @@ func (a *App) Collect() (map[string]string, error) {
 	return props, nil
 }
 
-func (a *App) LoadTags() (map[string]map[string]string, error) {
-	propsDef := make(map[string]map[string]string)
+func (a *App) LoadTags() (map[string]TagMap, error) {
+	propsDef := make(map[string]TagMap)
 	for _, dirPath := range a.polkaDirPaths {
 		confPath := filepath.Join(dirPath, "tags.yml")
-		var tagConfMap map[string]map[string]string
+		var tagConfMap map[string]TagMap
 		err := loadYAML(confPath, &tagConfMap)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -448,11 +467,6 @@ func (a *App) LoadTags() (map[string]map[string]string, error) {
 			return nil, err
 		}
 		for tag, children := range tagConfMap {
-			for k, v := range children {
-				if v == "" {
-					children[k] = k
-				}
-			}
 			propsDef[tag] = children // overwrite
 		}
 	}
@@ -512,7 +526,7 @@ func (a *App) Weave() ([]DotEntry, error) {
 	return weaver.Weave(a.polkaDirPaths, a.tagMap, a.ruleConfMap)
 }
 
-func (a *App) Expand() (map[string]string, map[string]string, error) {
+func (a *App) Expand() (TagMap, TagMap, error) {
 	expander := Expander{}
 	acceptedTags, rejectedTags := expander.Expand(a.tagConf, a.entryTags)
 	return acceptedTags, rejectedTags, nil
@@ -648,7 +662,7 @@ func makeTagItem(rawTag string, value string, depth int) tagItem {
 	}
 }
 
-func (e *Expander) walk(tagConf map[string]map[string]string, entryTags map[string]string) []tagItem {
+func (e *Expander) walk(tagConf map[string]TagMap, entryTags TagMap) []tagItem {
 	queue := list.New()
 	for k, v := range entryTags {
 		queue.PushBack(makeTagItem(k, v, 0))
@@ -710,11 +724,11 @@ func (e *Expander) walk(tagConf map[string]map[string]string, entryTags map[stri
 	return uniqTagItems
 }
 
-func (e *Expander) Expand(tagConf map[string]map[string]string, entryTags map[string]string) (acceptedTags map[string]string, rejectedTags map[string]string) {
+func (e *Expander) Expand(tagConf map[string]TagMap, entryTags TagMap) (acceptedTags TagMap, rejectedTags TagMap) {
 	tagItems := e.walk(tagConf, entryTags)
 
-	acceptedTags = make(map[string]string)
-	rejectedTags = make(map[string]string)
+	acceptedTags = make(TagMap)
+	rejectedTags = make(TagMap)
 
 	for _, item := range tagItems {
 		if item.Negative {
@@ -766,7 +780,7 @@ func (e *DotEntry) Path() string {
 	return e.Target.Path
 }
 
-func (w *Weaver) Weave(polkaDirPaths []string, tagMap map[string]string, ruleConfMap map[string]WeaverRule) ([]DotEntry, error) {
+func (w *Weaver) Weave(polkaDirPaths []string, tagMap TagMap, ruleConfMap map[string]WeaverRule) ([]DotEntry, error) {
 	sourcesMap := make(map[string][]DotSource)
 	targetMap := make(map[string]DotTarget)
 	for outFile, ruleConf := range ruleConfMap {
@@ -798,7 +812,7 @@ func (w *Weaver) Weave(polkaDirPaths []string, tagMap map[string]string, ruleCon
 	return dotEntries, nil
 }
 
-func (w *Weaver) Walk(baseDir string, tagMap map[string]string, ruleConf WeaverRule) (map[string]DotSource, error) {
+func (w *Weaver) Walk(baseDir string, tagMap TagMap, ruleConf WeaverRule) (map[string]DotSource, error) {
 	sourceMap := make(map[string]DotSource)
 	err := filepath.WalkDir(
 		baseDir,
@@ -885,7 +899,7 @@ type Generator struct {
 	NormalizeJoin bool
 }
 
-func (g *Generator) appendDotGtp(w io.Writer, source DotSource, tagMap map[string]string) error {
+func (g *Generator) appendDotGtp(w io.Writer, source DotSource, tagMap TagMap) error {
 	tpl, err := template.ParseFiles(source.Path)
 	if err != nil {
 		return fmt.Errorf("parse template %s: %w", source.Path, err)
@@ -897,7 +911,7 @@ func (g *Generator) appendDotGtp(w io.Writer, source DotSource, tagMap map[strin
 	return nil
 }
 
-func (g *Generator) appendDotText(w io.Writer, source DotSource, tagMap map[string]string) error {
+func (g *Generator) appendDotText(w io.Writer, source DotSource, tagMap TagMap) error {
 	inFile, err := os.Open(source.Path)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", source.Path, err)
@@ -909,7 +923,7 @@ func (g *Generator) appendDotText(w io.Writer, source DotSource, tagMap map[stri
 	return nil
 }
 
-func (g *Generator) appendDot(w io.Writer, source DotSource, tagMap map[string]string) error {
+func (g *Generator) appendDot(w io.Writer, source DotSource, tagMap TagMap) error {
 	var err error = nil
 	if slices.Contains(source.Tags, "gtp") {
 		err = g.appendDotGtp(w, source, tagMap)
@@ -919,7 +933,7 @@ func (g *Generator) appendDot(w io.Writer, source DotSource, tagMap map[string]s
 	return err
 }
 
-func (g *Generator) concatDots(w io.Writer, sources []DotSource, tagMap map[string]string) error {
+func (g *Generator) concatDots(w io.Writer, sources []DotSource, tagMap TagMap) error {
 	for i, source := range sources {
 		if !g.NormalizeJoin {
 			if err := g.appendDot(w, source, tagMap); err != nil {
@@ -946,7 +960,7 @@ func (g *Generator) concatDots(w io.Writer, sources []DotSource, tagMap map[stri
 	return nil
 }
 
-func (g *Generator) Generate(dotEntry DotEntry, tagMap map[string]string) error {
+func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 	// expand ~/
 	outFilePath, err := expandHome(dotEntry.Path())
 	if err != nil {

@@ -14,7 +14,7 @@ func TestExpander(t *testing.T) {
 	t.Run("regular", func(t *testing.T) {
 		// GIVEN:
 		e := Expander{}
-		tagConf := map[string]map[string]string{
+		tagConf := map[string]TagMap{
 			"linux": {
 				"systemctl": "/usr/bin/systemctl",
 			},
@@ -25,7 +25,7 @@ func TestExpander(t *testing.T) {
 				"emacsd": "emacsd",
 			},
 		}
-		entryTags := map[string]string{
+		entryTags := TagMap{
 			"linux":  "linux",
 			"arch":   "arch",
 			"pacman": "/usr/bin/pacman",
@@ -34,7 +34,7 @@ func TestExpander(t *testing.T) {
 		// WHEN:
 		acceptTags, rejectTags := e.Expand(tagConf, entryTags)
 		// THEN:
-		expectedAcceptTags := map[string]string{
+		expectedAcceptTags := TagMap{
 			"linux":     "linux",
 			"systemctl": "/usr/bin/systemctl",
 			"arch":      "arch",
@@ -42,7 +42,7 @@ func TestExpander(t *testing.T) {
 			"emacs":     "/usr/bin/emacs",
 			"emacsd":    "emacsd",
 		}
-		expectedRejectTags := map[string]string{}
+		expectedRejectTags := TagMap{}
 		if !reflect.DeepEqual(acceptTags, expectedAcceptTags) {
 			t.Errorf("acceptTags: got %v, want %v", acceptTags, expectedAcceptTags)
 		}
@@ -53,7 +53,7 @@ func TestExpander(t *testing.T) {
 	t.Run("hasRejectedTags", func(t *testing.T) {
 		// GIVEN:
 		e := Expander{}
-		tagConf := map[string]map[string]string{
+		tagConf := map[string]TagMap{
 			"linux": {
 				"systemctl": "/usr/bin/systemctl",
 			},
@@ -64,7 +64,7 @@ func TestExpander(t *testing.T) {
 				"emacsd": "emacsd",
 			},
 		}
-		entryTags := map[string]string{
+		entryTags := TagMap{
 			"linux":      "linux",
 			"arch":       "arch",
 			"pacman":     "/usr/bin/pacman",
@@ -75,13 +75,13 @@ func TestExpander(t *testing.T) {
 		// WHEN:
 		acceptTags, rejectTags := e.Expand(tagConf, entryTags)
 		// THEN:
-		expectedAcceptTags := map[string]string{
+		expectedAcceptTags := TagMap{
 			"arch":   "arch",
 			"emacs":  "/usr/bin/emacs",
 			"linux":  "linux",
 			"pacman": "/usr/bin/pacman",
 		}
-		expectedRejectTags := map[string]string{
+		expectedRejectTags := TagMap{
 			"emacsd":    "!emacsd",
 			"systemctl": "!systemctl",
 		}
@@ -95,7 +95,7 @@ func TestExpander(t *testing.T) {
 	t.Run("hasDoubleNegative", func(t *testing.T) {
 		// GIVEN:
 		e := Expander{}
-		tagConf := map[string]map[string]string{
+		tagConf := map[string]TagMap{
 			"linux": {
 				"systemctl": "/usr/bin/systemctl",
 			},
@@ -107,7 +107,7 @@ func TestExpander(t *testing.T) {
 				"emacsd": "emacsd",
 			},
 		}
-		entryTags := map[string]string{
+		entryTags := TagMap{
 			"linux":      "linux",
 			"arch":       "arch",
 			"pacman":     "/usr/bin/pacman",
@@ -118,14 +118,14 @@ func TestExpander(t *testing.T) {
 		// WHEN:
 		acceptTags, rejectTags := e.Expand(tagConf, entryTags)
 		// THEN:
-		expectedAcceptTags := map[string]string{
+		expectedAcceptTags := TagMap{
 			"arch":      "arch",
 			"emacs":     "/usr/bin/emacs",
 			"linux":     "linux",
 			"pacman":    "/usr/bin/pacman",
 			"systemctl": "/usr/bin/systemctl",
 		}
-		expectedRejectTags := map[string]string{
+		expectedRejectTags := TagMap{
 			"emacsd": "!emacsd",
 		}
 		if !reflect.DeepEqual(acceptTags, expectedAcceptTags) {
@@ -313,7 +313,7 @@ func TestWeaver(t *testing.T) {
 	w := Weaver{}
 
 	t.Run("walk/missing_base_dir_is_skipped", func(t *testing.T) {
-		sourceMap, err := w.Walk(filepath.Join(t.TempDir(), "nope"), map[string]string{}, WeaverRule{Pattern: anyPat})
+		sourceMap, err := w.Walk(filepath.Join(t.TempDir(), "nope"), TagMap{}, WeaverRule{Pattern: anyPat})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +333,7 @@ func TestWeaver(t *testing.T) {
 		os.Chmod(sub, 0)
 		t.Cleanup(func() { os.Chmod(sub, 0755) })
 
-		if _, err := w.Walk(dir, map[string]string{}, WeaverRule{Pattern: anyPat}); err == nil {
+		if _, err := w.Walk(dir, TagMap{}, WeaverRule{Pattern: anyPat}); err == nil {
 			t.Error("expected error for unreadable subdirectory")
 		}
 	})
@@ -342,7 +342,7 @@ func TestWeaver(t *testing.T) {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "config_linux.conf"), []byte("content"), 0644)
 
-		sourceMap, err := w.Walk(dir, map[string]string{"linux": "linux"}, WeaverRule{Pattern: anyPat})
+		sourceMap, err := w.Walk(dir, TagMap{"linux": "linux"}, WeaverRule{Pattern: anyPat})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +355,7 @@ func TestWeaver(t *testing.T) {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "config_linux.conf"), []byte("content"), 0644)
 
-		sourceMap, err := w.Walk(dir, map[string]string{}, WeaverRule{Pattern: anyPat})
+		sourceMap, err := w.Walk(dir, TagMap{}, WeaverRule{Pattern: anyPat})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,7 +368,7 @@ func TestWeaver(t *testing.T) {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "config_linux_arch.conf"), []byte("content"), 0644)
 
-		sourceMap, err := w.Walk(dir, map[string]string{"linux": "linux"}, WeaverRule{Pattern: anyPat})
+		sourceMap, err := w.Walk(dir, TagMap{"linux": "linux"}, WeaverRule{Pattern: anyPat})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -383,7 +383,7 @@ func TestWeaver(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, "skip.txt"), []byte("content"), 0644)
 
 		pat := regexp.MustCompile(`\.conf$`)
-		sourceMap, err := w.Walk(dir, map[string]string{}, WeaverRule{Pattern: pat})
+		sourceMap, err := w.Walk(dir, TagMap{}, WeaverRule{Pattern: pat})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +406,7 @@ func TestWeaver(t *testing.T) {
 			"/tmp/b": {Directories: []string{"dots"}, Pattern: regexp.MustCompile(`b_source`)},
 			"/tmp/a": {Directories: []string{"dots"}, Pattern: regexp.MustCompile(`a_source`)},
 		}
-		entries, err := w.Weave([]string{root}, map[string]string{}, ruleConfMap)
+		entries, err := w.Weave([]string{root}, TagMap{}, ruleConfMap)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -458,7 +458,7 @@ func TestGenerator(t *testing.T) {
 			},
 			Target: DotTarget{Path: out},
 		}
-		if err := g.Generate(entry, map[string]string{"home": "/home/user"}); err != nil {
+		if err := g.Generate(entry, TagMap{"home": "/home/user"}); err != nil {
 			t.Fatal(err)
 		}
 		content, _ := os.ReadFile(out)
@@ -574,7 +574,7 @@ func TestGenerator(t *testing.T) {
 			},
 			Target: DotTarget{Path: out},
 		}
-		if err := g.Generate(entry, map[string]string{}); err != nil {
+		if err := g.Generate(entry, TagMap{}); err != nil {
 			t.Fatal(err)
 		}
 		content, _ := os.ReadFile(out)
@@ -584,16 +584,17 @@ func TestGenerator(t *testing.T) {
 	})
 }
 
-func TestNewApp(t *testing.T) {
-	writeFile := func(t *testing.T, path string, content string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
+func writeFile(t *testing.T, path string, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewApp(t *testing.T) {
 	boolPtr := func(b bool) *bool { return &b }
 
 	t.Run("fallback_without_config", func(t *testing.T) {
@@ -744,6 +745,35 @@ func TestNewApp(t *testing.T) {
 }
 
 func TestLoadEntry(t *testing.T) {
+	t.Run("null_defaults_to_tag_name_and_empty_string_stays", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+			want    string
+		}{
+			{"omitted_flow", `{"x"}`, "x"},
+			{"omitted_block", "x:\n", "x"},
+			{"explicit_null", "x: null\n", "x"},
+			{"tilde", "x: ~\n", "x"},
+			{"empty_string", "x: \"\"\n", ""},
+			{"string", "x: value\n", "value"},
+			{"scalar", "x: 42\n", "42"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "entry.yml")
+				writeFile(t, path, tc.content)
+				app := App{entries: []PathSpec{{Path: path}}}
+				got, err := app.LoadEntry()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := (TagMap{"x": tc.want}); !reflect.DeepEqual(got, want) {
+					t.Errorf("tags = %#v, want %#v", got, want)
+				}
+			})
+		}
+	})
+
 	t.Run("merges_in_order_with_inline_tags_last", func(t *testing.T) {
 		dir := t.TempDir()
 		base := filepath.Join(dir, "entry.yml")
@@ -752,18 +782,18 @@ func TestLoadEntry(t *testing.T) {
 		os.WriteFile(host, []byte("arch: \"!arch\"\neditor: vim\n"), 0644)
 		app := App{
 			entries:    []PathSpec{{Path: base}, {Path: host}},
-			inlineTags: map[string]string{"editor": "", "wsl": ""},
+			inlineTags: TagMap{"editor": "", "wsl": "wsl"},
 		}
 
 		props, err := app.LoadEntry()
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := map[string]string{
+		want := TagMap{
 			"linux":  "linux",
 			"arch":   "!arch",
 			"emacs":  "/usr/bin/emacs",
-			"editor": "editor",
+			"editor": "",
 			"wsl":    "wsl",
 		}
 		if !reflect.DeepEqual(props, want) {
@@ -791,7 +821,7 @@ func TestLoadEntry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := map[string]string{"linux": "linux"}; !reflect.DeepEqual(props, want) {
+		if want := (TagMap{"linux": "linux"}); !reflect.DeepEqual(props, want) {
 			t.Errorf("props = %v, want %v", props, want)
 		}
 	})
@@ -806,7 +836,7 @@ func TestLoadEntry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := map[string]string{"wsl": "wsl"}; !reflect.DeepEqual(props, want) {
+		if want := (TagMap{"wsl": "wsl"}); !reflect.DeepEqual(props, want) {
 			t.Errorf("props = %v, want %v", props, want)
 		}
 	})
@@ -971,7 +1001,7 @@ func TestLoadRulesValidation(t *testing.T) {
 }
 
 func TestLoadPathsValidation(t *testing.T) {
-	collect := func(t *testing.T, content string) (map[string]string, error) {
+	collect := func(t *testing.T, content string) (TagMap, error) {
 		t.Helper()
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "paths.yml"), []byte(content), 0644)
@@ -1000,7 +1030,7 @@ nothing:
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := map[string]string{
+		want := TagMap{
 			"cargo": filepath.Join(home, ".cargo"),
 			"myenv": "value",
 		}
@@ -1026,7 +1056,7 @@ nothing:
 
 func TestLoadYAML(t *testing.T) {
 	t.Run("missing_file_is_not_exist", func(t *testing.T) {
-		var v map[string]string
+		var v TagMap
 		err := loadYAML(filepath.Join(t.TempDir(), "nope.yml"), &v)
 		if !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("err = %v, want fs.ErrNotExist", err)
@@ -1065,6 +1095,45 @@ func TestLoadYAML(t *testing.T) {
 }
 
 func TestApp(t *testing.T) {
+	t.Run("tag_values_through_generation", func(t *testing.T) {
+		root := t.TempDir()
+		comp := filepath.Join(root, "common")
+		out := filepath.Join(root, "out.conf")
+		t.Setenv("POLKADOT_TEST_X", "collected value")
+		writeFile(t, filepath.Join(root, "entry.yml"), `{"x", "parent", "override": "old", "!rejected"}`)
+		writeFile(t, filepath.Join(root, "polkadot.yml"), "tags: {inline, override}\ncomponents: [common]\n")
+		writeFile(t, filepath.Join(comp, "tags.yml"), "parent: {child, empty: \"\", value: explicit, rejected, '!rejectedChild'}\n")
+		writeFile(t, filepath.Join(comp, "paths.yml"), "x: [{type: env, name: POLKADOT_TEST_X}]\n")
+		writeFile(t, filepath.Join(comp, "rules.yml"), out+":\n  dir: dots\n  pat: \\.conf$\n")
+		writeFile(t, filepath.Join(comp, "dots", "config_x_child_inline_override_gtp.conf"),
+			`{{if .x}}{{.x}}{{end}}|{{if .child}}{{.child}}{{end}}|{{if not .empty}}empty{{end}}|{{.value}}|{{.undefined}}`)
+
+		app, err := NewApp(root, "", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		want := TagMap{
+			"x": "x", "parent": "parent", "override": "override", "inline": "inline", "child": "child",
+			"empty": "", "value": "explicit", "default": "default", "gtp": "gtp", "dotfiles": root,
+		}
+		if !reflect.DeepEqual(app.tagMap, want) {
+			t.Errorf("tags = %#v, want %#v", app.tagMap, want)
+		}
+		if err := app.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(content) != "x|child|empty|explicit|\n" {
+			t.Errorf("output = %q, want %q", content, "x|child|empty|explicit|\n")
+		}
+	})
+
 	t.Run("rule_without_sources_keeps_existing_file", func(t *testing.T) {
 		root := t.TempDir()
 		comp := filepath.Join(root, "common")
