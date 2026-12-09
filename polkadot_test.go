@@ -339,6 +339,24 @@ func TestWeaver(t *testing.T) {
 		}
 	})
 
+	t.Run("walk/nested_names_use_slashes", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "sub", "deep", "config_linux.conf"), "content")
+
+		pat := regexp.MustCompile(`^sub/deep/config`)
+		sourceMap, err := w.Walk(dir, TagMap{"linux": "linux"}, WeaverRule{Pattern: pat})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, ok := sourceMap["sub/deep/config_linux.conf"]
+		if !ok || len(sourceMap) != 1 {
+			t.Fatalf("sourceMap = %v, want only sub/deep/config_linux.conf", sourceMap)
+		}
+		if !reflect.DeepEqual(source.Tags, []string{"linux"}) {
+			t.Errorf("tags = %v, want [linux]", source.Tags)
+		}
+	})
+
 	t.Run("tag_gating/accepts_matching", func(t *testing.T) {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "config_linux.conf"), []byte("content"), 0644)
@@ -658,8 +676,9 @@ func TestNewApp(t *testing.T) {
 	t.Run("resolves_paths_relative_to_config", func(t *testing.T) {
 		pwd := t.TempDir()
 		root := t.TempDir()
+		abs := t.TempDir() // absolute on every OS, unlike /abs on Windows
 		configPath := filepath.Join(root, "polkadot.yml")
-		writeFile(t, configPath, "entries: [entry.yml, {path: hosts/a.yml, optional: true}]\ncomponents: [common, /abs/linux, {path: local, optional: true}]\n")
+		writeFile(t, configPath, "entries: [entry.yml, {path: hosts/a.yml, optional: true}]\ncomponents: [common, '"+abs+"', {path: local, optional: true}]\n")
 
 		app, err := NewApp(pwd, configPath, nil, nil)
 		if err != nil {
@@ -677,7 +696,7 @@ func TestNewApp(t *testing.T) {
 		}
 		wantComponents := []PathSpec{
 			{Path: filepath.Join(root, "common")},
-			{Path: "/abs/linux"},
+			{Path: abs},
 			{Path: filepath.Join(root, "local"), Optional: true},
 		}
 		if !reflect.DeepEqual(app.components, wantComponents) {

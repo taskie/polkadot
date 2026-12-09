@@ -827,8 +827,12 @@ func (w *Weaver) Walk(baseDir string, tagMap TagMap, ruleConf WeaverRule) (map[s
 			if d.IsDir() {
 				return nil
 			}
-			name := strings.TrimPrefix(path, baseDir)
-			name = strings.TrimPrefix(name, "/")
+			// Match pat against a slash-separated path on every OS.
+			rel, err := filepath.Rel(baseDir, path)
+			if err != nil {
+				return err
+			}
+			name := filepath.ToSlash(rel)
 			if ruleConf.Pattern.MatchString(name) {
 				tags := extractTagsFromPath(name)
 				for _, tag := range tags {
