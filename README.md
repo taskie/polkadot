@@ -8,11 +8,13 @@ An application to generate dotfiles from https://github.com/taskie/dotfiles .
 ## Usage
 
 ```
-polkadot [-c <polkadot.yml>] [-n] [-raw] [-v] [-V] [<component-dir> ...]
+polkadot [-c <polkadot.yml>] [-n] [-d] [-raw] [-v] [-V] [<component-dir> ...]
 ```
 
 - `-c` — path to a `polkadot.yml` config (default: `./polkadot.yml` if present).
 - `-n` — dry run; resolve everything but don't write any files.
+- `-d` — show a unified diff of each file that would change; with `-n`, nothing
+  is written.
 - `-raw` — concatenate fragments without normalizing newlines.
 - `-v` — verbose; show status headers, debug logs, and each target's sources.
 - `-V` — print the version and exit.
@@ -80,8 +82,9 @@ Generate the dotfiles:
 
 ```sh
 cd path/to/dotfiles
-polkadot -n common   # preview what would be written
-polkadot common      # write the files (here, ~/.bashrc)
+polkadot -n common     # preview what would be written
+polkadot -n -d common  # ...and how each file would change
+polkadot common        # write the files (here, ~/.bashrc)
 ```
 
 ### `polkadot.yml`

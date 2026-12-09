@@ -27,12 +27,18 @@ single `App` struct.
 ## Invocation
 
 ```
-polkadot [-c <polkadot.yml>] [-n] [-raw] [-v] [-V] [<component-dir> ...]
+polkadot [-c <polkadot.yml>] [-n] [-d] [-raw] [-v] [-V] [<component-dir> ...]
 ```
 
 - `-c` — path to a `polkadot.yml` config. Defaults to `./polkadot.yml` if it
   exists.
-- `-n` — dry run: do everything except write output files.
+- `-n` — dry run: do everything except write output files. Templates are
+  rendered only with `-d`.
+- `-d` — write a unified diff (built in: `unifiedDiff`, an LCS over lines after
+  cutting the common prefix and suffix) of each target whose content or mode
+  would change to stdout, after the target list; a new file is diffed against
+  `/dev/null`. With `-n`, the files are rendered but not written, and neither
+  directories nor `check_command` temporary files are created.
 - `-raw` — concatenate fragments verbatim (no newline normalization).
 - `-v` — verbose: status headers and debug logs (stderr), and each target's
   source fragments (stdout).

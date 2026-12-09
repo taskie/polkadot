@@ -57,6 +57,7 @@ func main() {
 func run() error {
 	configFlag := flag.String("c", "", "path to "+configFileName+" (default: ./"+configFileName+" if it exists)")
 	dryRunFlag := flag.Bool("n", false, "performs a trial run")
+	diffFlag := flag.Bool("d", false, "shows a diff of each file that changes (with -n, without writing)")
 	rawFlag := flag.Bool("raw", false, "concatenate files without normalizing newlines")
 	verboseFlag := flag.Bool("v", false, "shows status headers, debug logs, and sources")
 	versionFlag := flag.Bool("V", false, "shows version info")
@@ -83,6 +84,9 @@ func run() error {
 	}
 	app.verbose = *verboseFlag
 	app.dryRun = *dryRunFlag
+	if *diffFlag {
+		app.diff = os.Stdout
+	}
 
 	app.status(color.FgCyan, "Preparing...")
 	err = app.Prepare()
@@ -93,6 +97,9 @@ func run() error {
 		color.New(color.FgYellow, color.Bold).Fprintln(os.Stderr, "* Dry-run mode is enabled.")
 	} else {
 		app.status(color.FgCyan, "Executing...")
+	}
+	// A dry run renders the files only to show their diffs.
+	if !*dryRunFlag || *diffFlag {
 		err = app.Execute()
 		if err != nil {
 			return err
@@ -257,8 +264,9 @@ type App struct {
 	components      []PathSpec
 	polkaDirPaths   []string // components that exist, set by CheckComponents
 	verbose         bool
-	dryRun          bool  // -n: nothing is written
-	checkCommands   *bool // check_commands of polkadot.yml
+	dryRun          bool      // render without writing
+	diff            io.Writer // if set, receives a diff of each file that changes
+	checkCommands   *bool     // check_commands of polkadot.yml
 	// Load
 	entryTags   TagMap
 	tagConf     map[string]TagMap
@@ -572,7 +580,7 @@ func (a *App) checkCheckCommands() error {
 }
 
 func (a *App) Generate() error {
-	generator := Generator{NormalizeJoin: !a.rawConcat}
+	generator := Generator{NormalizeJoin: !a.rawConcat, DryRun: a.dryRun, Diff: a.diff}
 	runChecks := a.checkCommands != nil && *a.checkCommands
 	for _, entry := range a.dotEntries {
 		if !runChecks && len(entry.Target.CheckCommand) > 0 {
@@ -949,6 +957,8 @@ var excessNewlines = regexp.MustCompile(`\n{3,}`)
 
 type Generator struct {
 	NormalizeJoin bool
+	DryRun        bool      // render without writing
+	Diff          io.Writer // if set, receives a diff of each file that changes
 }
 
 func isTemplate(source DotSource) bool {
@@ -1042,12 +1052,6 @@ func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 		return err
 	}
 
-	// mkdir -p
-	dir := filepath.Dir(outFilePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-
 	mode := 0644
 	if dotEntry.Target.Mode != nil {
 		mode = *dotEntry.Target.Mode
@@ -1056,15 +1060,200 @@ func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 	if err := g.concatDots(&buf, dotEntry.Sources, tagMap); err != nil {
 		return err
 	}
+	if g.Diff != nil {
+		if err := writeFileDiff(g.Diff, dotEntry.Path(), outFilePath, buf.Bytes(), os.FileMode(mode)); err != nil {
+			return err
+		}
+	}
+	if g.DryRun {
+		return nil
+	}
 	// Leave an identical file alone, so its mtime is kept and no check runs.
 	if sameFile(outFilePath, buf.Bytes(), os.FileMode(mode)) {
 		return nil
+	}
+	dir := filepath.Dir(outFilePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 	var verify func(string) error
 	if len(dotEntry.Target.CheckCommand) > 0 {
 		verify = func(tmpPath string) error { return runCheck(dotEntry.Target.CheckCommand, tmpPath) }
 	}
 	return writeFileAtomic(outFilePath, buf.Bytes(), os.FileMode(mode), verify)
+}
+
+// writeFileDiff writes a unified diff from the file at path, following
+// symlinks, to content and mode, labeled with name. A missing file is diffed
+// as /dev/null; a mode change is shown in the labels. Nothing is written if
+// the file already has that content and mode.
+func writeFileDiff(w io.Writer, name string, path string, content []byte, mode os.FileMode) error {
+	oldLabel, newLabel := name, name
+	var current []byte
+	fi, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		oldLabel = "/dev/null"
+	case err != nil:
+		return err
+	default:
+		if current, err = os.ReadFile(path); err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		if !sameMode(fi.Mode(), mode) {
+			oldLabel = fmt.Sprintf("%s\t(mode %o)", name, fi.Mode().Perm())
+			newLabel = fmt.Sprintf("%s\t(mode %o)", name, mode)
+		} else if bytes.Equal(current, content) {
+			return nil
+		}
+	}
+	bold := color.New(color.Bold)
+	bold.Fprintf(w, "--- %s\n", oldLabel)
+	bold.Fprintf(w, "+++ %s\n", newLabel)
+	for _, line := range unifiedDiff(current, content, 3) {
+		switch line[0] {
+		case '@':
+			color.New(color.FgCyan).Fprint(w, line)
+		case '-':
+			color.New(color.FgRed).Fprint(w, line)
+		case '+':
+			color.New(color.FgGreen).Fprint(w, line)
+		default:
+			fmt.Fprint(w, line)
+		}
+	}
+	return nil
+}
+
+// unifiedDiff returns the hunks of a unified diff from a to b with the given
+// number of context lines, one string per output line including its newline.
+// It is nil if a and b are equal.
+func unifiedDiff(a, b []byte, context int) []string {
+	ops := diffLines(splitLines(a), splitLines(b))
+	var out []string
+	// aPos[i] and bPos[i] count the lines of a and b before ops[i].
+	aPos := make([]int, len(ops)+1)
+	bPos := make([]int, len(ops)+1)
+	for i, op := range ops {
+		aPos[i+1], bPos[i+1] = aPos[i], bPos[i]
+		if op.kind != '+' {
+			aPos[i+1]++
+		}
+		if op.kind != '-' {
+			bPos[i+1]++
+		}
+	}
+	for i := 0; i < len(ops); {
+		if ops[i].kind == ' ' {
+			i++
+			continue
+		}
+		// Extend the hunk while the next change is within 2*context lines.
+		start := max(0, i-context)
+		end := i
+		for j := i; j < len(ops); j++ {
+			if ops[j].kind != ' ' {
+				end = j + 1
+			} else if j-end >= 2*context {
+				break
+			}
+		}
+		end = min(len(ops), end+context)
+		out = append(out, fmt.Sprintf("@@ -%s +%s @@\n",
+			hunkRange(aPos[start], aPos[end]-aPos[start]),
+			hunkRange(bPos[start], bPos[end]-bPos[start])))
+		for _, op := range ops[start:end] {
+			line := string(op.kind) + op.line
+			if !strings.HasSuffix(op.line, "\n") {
+				line += "\n\\ No newline at end of file\n"
+			}
+			out = append(out, line)
+		}
+		i = end
+	}
+	return out
+}
+
+// hunkRange formats the start and length of a hunk as diff -u does.
+func hunkRange(before, length int) string {
+	switch length {
+	case 0:
+		return fmt.Sprintf("%d,0", before)
+	case 1:
+		return strconv.Itoa(before + 1)
+	default:
+		return fmt.Sprintf("%d,%d", before+1, length)
+	}
+}
+
+type diffOp struct {
+	kind byte   // ' ', '-' or '+'
+	line string // including its newline, if any
+}
+
+// splitLines splits b after each newline; the last line may lack one.
+func splitLines(b []byte) []string {
+	var lines []string
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			lines = append(lines, string(b))
+			break
+		}
+		lines = append(lines, string(b[:i+1]))
+		b = b[i+1:]
+	}
+	return lines
+}
+
+// diffLines returns an edit script from a to b based on their longest common
+// subsequence. The common prefix and suffix are cut first, so a small change to
+// a large file stays cheap.
+func diffLines(a, b []string) []diffOp {
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(a)-prefix && suffix < len(b)-prefix && a[len(a)-1-suffix] == b[len(b)-1-suffix] {
+		suffix++
+	}
+	am, bm := a[prefix:len(a)-suffix], b[prefix:len(b)-suffix]
+	n, m := len(am), len(bm)
+	// lcs[i*(m+1)+j] is the length of the LCS of am[i:] and bm[j:].
+	lcs := make([]int32, (n+1)*(m+1))
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			if am[i] == bm[j] {
+				lcs[i*(m+1)+j] = lcs[(i+1)*(m+1)+j+1] + 1
+			} else {
+				lcs[i*(m+1)+j] = max(lcs[(i+1)*(m+1)+j], lcs[i*(m+1)+j+1])
+			}
+		}
+	}
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for _, line := range a[:prefix] {
+		ops = append(ops, diffOp{' ', line})
+	}
+	i, j := 0, 0
+	for i < n || j < m {
+		switch {
+		case i < n && j < m && am[i] == bm[j]:
+			ops = append(ops, diffOp{' ', am[i]})
+			i++
+			j++
+		case j == m || (i < n && lcs[(i+1)*(m+1)+j] >= lcs[i*(m+1)+j+1]):
+			ops = append(ops, diffOp{'-', am[i]})
+			i++
+		default:
+			ops = append(ops, diffOp{'+', bm[j]})
+			j++
+		}
+	}
+	for _, line := range a[len(a)-suffix:] {
+		ops = append(ops, diffOp{' ', line})
+	}
+	return ops
 }
 
 // sameMode reports whether a file with mode current already has the

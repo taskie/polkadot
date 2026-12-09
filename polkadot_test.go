@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fatih/color"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -815,6 +817,106 @@ func TestGeneratorWrite(t *testing.T) {
 		}
 		if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("out was written: %v", err)
+		}
+	})
+}
+
+func TestUnifiedDiff(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b string
+		want string
+	}{
+		{"equal", "a\nb\n", "a\nb\n", ""},
+		{
+			// Matches diff -u: the changes are 8 lines apart, more than twice the context.
+			"two_hunks_and_missing_newline",
+			"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
+			"1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n11\n12\nadded",
+			"@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n" +
+				"@@ -10,3 +10,4 @@\n 10\n 11\n 12\n+added\n\\ No newline at end of file\n",
+		},
+		{"new_file", "", "x\ny\n", "@@ -0,0 +1,2 @@\n+x\n+y\n"},
+		{"one_line_left", "a\nb\n", "a\n", "@@ -1,2 +1 @@\n a\n-b\n"},
+		{"newline_added_at_end", "a", "a\n", "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(unifiedDiff([]byte(tc.a), []byte(tc.b), 3), "")
+			if got != tc.want {
+				t.Errorf("got\n%s\nwant\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGeneratorDiff(t *testing.T) {
+	color.NoColor = true
+	generate := func(t *testing.T, out string, content string, dryRun bool) string {
+		t.Helper()
+		src := filepath.Join(t.TempDir(), "a.conf")
+		writeFile(t, src, content)
+		var diff bytes.Buffer
+		g := Generator{NormalizeJoin: true, DryRun: dryRun, Diff: &diff}
+		entry := DotEntry{
+			Sources: []DotSource{{Name: "a.conf", Path: src, Tags: []string{}}},
+			Target:  DotTarget{Path: out},
+		}
+		if err := g.Generate(entry, TagMap{}); err != nil {
+			t.Fatal(err)
+		}
+		return diff.String()
+	}
+
+	t.Run("dry_run_shows_diff_without_writing", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "old\n")
+		got := generate(t, out, "new\n", true)
+		want := "--- " + out + "\n+++ " + out + "\n@@ -1 +1 @@\n-old\n+new\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if content, _ := os.ReadFile(out); string(content) != "old\n" {
+			t.Errorf("dry run wrote %q", content)
+		}
+	})
+
+	t.Run("new_file_in_new_dir", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "sub")
+		out := filepath.Join(dir, "out.conf")
+		if got, want := generate(t, out, "new\n", true), "--- /dev/null\n+++ "+out+"\n@@ -0,0 +1 @@\n+new\n"; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("dry run created the directory: %v", err)
+		}
+	})
+
+	t.Run("mode_change_only", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "same\n")
+		os.Chmod(out, 0600)
+		want := "--- " + out + "\t(mode 600)\n+++ " + out + "\t(mode 644)\n"
+		if got := generate(t, out, "same\n", true); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("identical_file_shows_nothing", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "same\n")
+		if got := generate(t, out, "same\n", true); got != "" {
+			t.Errorf("got %q, want no diff", got)
+		}
+	})
+
+	t.Run("diff_then_write", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "old\n")
+		if got := generate(t, out, "new\n", false); !strings.Contains(got, "+new\n") {
+			t.Errorf("got %q, want a diff", got)
+		}
+		if content, _ := os.ReadFile(out); string(content) != "new\n" {
+			t.Errorf("got %q, want %q", content, "new\n")
 		}
 	})
 }
