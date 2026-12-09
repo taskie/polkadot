@@ -203,6 +203,12 @@ link is kept.
 - Fragments tagged `gtp` (the built-in "go-template" tag) are rendered through
   Go's `text/template` with `tagMap` as the data context.
 - All other fragments are copied verbatim.
+- Unless `raw` is set, only the joins are normalized: newlines around each
+  fragment are trimmed, a fragment that renders empty is dropped, and the rest
+  are separated by one blank line. Blank lines inside a plain fragment are kept
+  (e.g. PEP 8's two blank lines); in a rendered template, where an `{{if}}`
+  that is false leaves its blank lines behind, runs of blank lines collapse
+  into one.
 
 ## Conventions a component directory must follow
 

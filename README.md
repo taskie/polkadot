@@ -97,7 +97,8 @@ raw: false          # same as -raw
 polkadot -c ~/dotfiles/polkadot.yml -n
 ```
 
-For each output file, matching fragments are concatenated in sorted order; a
+For each output file, matching fragments are concatenated in sorted order with
+one blank line between them (`-raw` joins them verbatim); a
 fragment is included only when every tag encoded in its filename
 (`name_tag1_tag2.ext`) is active. Fragments tagged `gtp` are rendered with Go's
 `text/template`, receiving the resolved tag map as their data, so

@@ -899,6 +899,10 @@ type Generator struct {
 	NormalizeJoin bool
 }
 
+func isTemplate(source DotSource) bool {
+	return slices.Contains(source.Tags, "gtp")
+}
+
 func (g *Generator) appendDotGtp(w io.Writer, source DotSource, tagMap TagMap) error {
 	tpl, err := template.ParseFiles(source.Path)
 	if err != nil {
@@ -925,7 +929,7 @@ func (g *Generator) appendDotText(w io.Writer, source DotSource, tagMap TagMap) 
 
 func (g *Generator) appendDot(w io.Writer, source DotSource, tagMap TagMap) error {
 	var err error = nil
-	if slices.Contains(source.Tags, "gtp") {
+	if isTemplate(source) {
 		err = g.appendDotGtp(w, source, tagMap)
 	} else {
 		err = g.appendDotText(w, source, tagMap)
@@ -933,27 +937,46 @@ func (g *Generator) appendDot(w io.Writer, source DotSource, tagMap TagMap) erro
 	return err
 }
 
+// concatDots writes the fragments in order. With NormalizeJoin, newlines around
+// each fragment are trimmed, fragments that render empty are dropped, the rest
+// are separated by one blank line, and the output ends with a single newline.
+// Blank lines inside a plain fragment are kept as they are; in a rendered
+// template, where an {{if}} block that is false leaves its blank lines behind,
+// runs of blank lines are collapsed into one.
 func (g *Generator) concatDots(w io.Writer, sources []DotSource, tagMap TagMap) error {
-	for i, source := range sources {
-		if !g.NormalizeJoin {
+	if !g.NormalizeJoin {
+		for _, source := range sources {
 			if err := g.appendDot(w, source, tagMap); err != nil {
 				return err
 			}
-			continue
 		}
+		return nil
+	}
+	written := false
+	for _, source := range sources {
 		var buf bytes.Buffer
 		if err := g.appendDot(&buf, source, tagMap); err != nil {
 			return err
 		}
-		content := bytes.TrimRight(buf.Bytes(), "\n")
+		content := bytes.Trim(buf.Bytes(), "\n")
+		if isTemplate(source) {
+			content = excessNewlines.ReplaceAll(content, []byte("\n\n"))
+		}
+		if len(content) == 0 {
+			continue
+		}
+		if written {
+			if _, err := io.WriteString(w, "\n\n"); err != nil {
+				return err
+			}
+		}
 		if _, err := w.Write(content); err != nil {
 			return err
 		}
-		sep := "\n\n"
-		if i == len(sources)-1 {
-			sep = "\n"
-		}
-		if _, err := io.WriteString(w, sep); err != nil {
+		written = true
+	}
+	if written {
+		if _, err := io.WriteString(w, "\n"); err != nil {
 			return err
 		}
 	}
@@ -981,12 +1004,7 @@ func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 	if err := g.concatDots(&buf, dotEntry.Sources, tagMap); err != nil {
 		return err
 	}
-	content := buf.Bytes()
-	if g.NormalizeJoin {
-		content = excessNewlines.ReplaceAll(content, []byte("\n\n"))
-	}
-
-	return writeFileAtomic(outFilePath, content, os.FileMode(mode))
+	return writeFileAtomic(outFilePath, buf.Bytes(), os.FileMode(mode))
 }
 
 // writeFileAtomic writes content to a temporary file in the same directory and

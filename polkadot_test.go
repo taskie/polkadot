@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -517,14 +518,14 @@ func TestGenerator(t *testing.T) {
 		}
 	})
 
-	t.Run("normalize_join/collapses_excess_newlines", func(t *testing.T) {
+	t.Run("normalize_join/keeps_blank_lines_inside_fragment", func(t *testing.T) {
 		dir := t.TempDir()
-		p := filepath.Join(dir, "a.conf")
-		os.WriteFile(p, []byte("aaa\n\n\nbbb"), 0644)
+		p := filepath.Join(dir, "a.py")
+		os.WriteFile(p, []byte("import os\n\n\ndef f():\n    pass\n"), 0644)
 
-		out := filepath.Join(dir, "out.conf")
+		out := filepath.Join(dir, "out.py")
 		entry := DotEntry{
-			Sources: []DotSource{{Name: "a.conf", Path: p, Tags: []string{}}},
+			Sources: []DotSource{{Name: "a.py", Path: p, Tags: []string{}}},
 			Target:  DotTarget{Path: out},
 		}
 		gn := Generator{NormalizeJoin: true}
@@ -532,8 +533,47 @@ func TestGenerator(t *testing.T) {
 			t.Fatal(err)
 		}
 		content, _ := os.ReadFile(out)
-		if string(content) != "aaa\n\nbbb\n" {
-			t.Errorf("got %q, want %q", string(content), "aaa\n\nbbb\n")
+		if want := "import os\n\n\ndef f():\n    pass\n"; string(content) != want {
+			t.Errorf("got %q, want %q", string(content), want)
+		}
+	})
+
+	t.Run("normalize_join/trims_fragments_and_collapses_blank_lines_in_templates", func(t *testing.T) {
+		dir := t.TempDir()
+		write := func(name, content string) DotSource {
+			p := filepath.Join(dir, name)
+			os.WriteFile(p, []byte(content), 0644)
+			source := DotSource{Name: name, Path: p, Tags: []string{}}
+			if strings.Contains(name, "_gtp") {
+				source.Tags = []string{"gtp"}
+			}
+			return source
+		}
+		out := filepath.Join(dir, "out.conf")
+		entry := DotEntry{
+			Sources: []DotSource{
+				write("a.conf", "\n\naaa\n"),
+				write("b_gtp.conf", "top\n{{if .x}}\nxxx\n{{end}}\n\n{{if .y}}\nyyy\n{{end}}\n\nbottom\n"),
+				write("c_gtp.conf", "{{if .x}}ccc{{end}}\n"),
+				write("d.conf", "\nddd"),
+			},
+			Target: DotTarget{Path: out},
+		}
+		gn := Generator{NormalizeJoin: true}
+		for _, tc := range []struct {
+			tags TagMap
+			want string
+		}{
+			{TagMap{}, "aaa\n\ntop\n\nbottom\n\nddd\n"},
+			{TagMap{"x": "x"}, "aaa\n\ntop\n\nxxx\n\nbottom\n\nccc\n\nddd\n"},
+		} {
+			if err := gn.Generate(entry, tc.tags); err != nil {
+				t.Fatal(err)
+			}
+			content, _ := os.ReadFile(out)
+			if string(content) != tc.want {
+				t.Errorf("tags %v: got %q, want %q", tc.tags, string(content), tc.want)
+			}
 		}
 	})
 
