@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1593,6 +1594,272 @@ func TestCheckComponents(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHelperVersion is not a test: it is the version command run by
+// TestVersions through the test binary. The arguments after "--" are
+// `<exit code> <sleep> <output...>`; each run appends a line to
+// POLKADOT_HELPER_LOG.
+func TestHelperVersion(t *testing.T) {
+	if os.Getenv("POLKADOT_HELPER_VERSION") != "1" {
+		t.Skip("helper process")
+	}
+	args := flagArgs()
+	if log := os.Getenv("POLKADOT_HELPER_LOG"); log != "" {
+		f, _ := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		fmt.Fprintln(f, strings.Join(args, " "))
+		f.Close()
+	}
+	code, _ := strconv.Atoi(args[0])
+	d, _ := time.ParseDuration(args[1])
+	time.Sleep(d)
+	output := strings.Join(args[2:], " ")
+	if output == "$LC_ALL" {
+		output = "locale " + os.Getenv("LC_ALL")
+	}
+	fmt.Println(output)
+	os.Exit(code)
+}
+
+func TestVersionParsing(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"3.2", "3.2.0", 0},
+		{"3.10", "3.9", 1},
+		{"2.43.0", "2.5", 1},
+		{"1", "1.0.1", -1},
+	} {
+		a, errA := parseVersion(tc.a)
+		b, errB := parseVersion(tc.b)
+		if errA != nil || errB != nil {
+			t.Fatalf("parse %q, %q: %v, %v", tc.a, tc.b, errA, errB)
+		}
+		if got := compareVersions(a, b); got != tc.want {
+			t.Errorf("compare %q %q = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+	for _, s := range []string{"", "3.", "3.x", "v3", "3.3a", "-1", "+1"} {
+		if _, err := parseVersion(s); err == nil {
+			t.Errorf("parseVersion(%q): expected error", s)
+		}
+	}
+
+	for _, tc := range []struct {
+		pattern, output, want string
+	}{
+		{"", "tmux 3.4\n", "3.4"},
+		{"", "git version 2.43.0\n", "2.43.0"},
+		{"", "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n", "5.2.21"},
+		{"", "zsh 5.9 (x86_64-pc-linux-gnu)\n", "5.9"},
+		{"", "NVIM v0.9.5\nBuild type: Release\n", "0.9.5"},
+		{`tmux (\S+)`, "tmux 3.3a\n", "3.3a"},
+		{`tmux (\d+(?:\.\d+)*)`, "tmux 3.3a\n", "3.3"},
+		{`\d+`, "foo 12\n", "12"},
+		{`(?m)^Version: (.+)$`, "Name: x\nVersion: 1.2-beta\n", "1.2-beta"},
+	} {
+		pattern := defaultVersionPattern
+		if tc.pattern != "" {
+			pattern = regexp.MustCompile(tc.pattern)
+		}
+		got, err := extractVersion(pattern, tc.output)
+		if err != nil || got != tc.want {
+			t.Errorf("extractVersion(%q, %q) = %q, %v, want %q", tc.pattern, tc.output, got, err, tc.want)
+		}
+	}
+	if _, err := extractVersion(defaultVersionPattern, "no version here\n"); err == nil {
+		t.Error("expected error without a version in the output")
+	}
+}
+
+func TestVersions(t *testing.T) {
+	t.Setenv("POLKADOT_HELPER_VERSION", "1")
+	helper := func(code int, sleep string, output ...string) []string {
+		return append([]string{os.Args[0], "-test.run=^TestHelperVersion$", "--", strconv.Itoa(code), sleep}, output...)
+	}
+	collect := func(t *testing.T, specs map[string]VersionSpec, noExec bool) (TagMap, error) {
+		t.Helper()
+		probes, err := compileVersionProbes(specs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := App{versionProbes: probes, noExec: noExec}
+		return app.CollectVersions()
+	}
+
+	t.Run("sets_tags_in_range_and_runs_each_command_once", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		tmux := helper(0, "0s", "tmux", "3.4")
+		tags, err := collect(t, map[string]VersionSpec{
+			"tmuxversion": {Command: tmux},
+			"tmux32":      {Command: tmux, AtLeast: "3.2"},
+			"tmux35":      {Command: tmux, AtLeast: "3.5"},
+			"tmux3":       {Command: tmux, AtLeast: "3", Below: "4"},
+			"tmuxold":     {Command: tmux, Below: "3.4"},
+			"tmuxname":    {Command: tmux, Pattern: `^(\w+)`},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := TagMap{"tmuxversion": "3.4", "tmux32": "3.4", "tmux3": "3.4", "tmuxname": "tmux"}
+		if !reflect.DeepEqual(tags, want) {
+			t.Errorf("tags = %v, want %v", tags, want)
+		}
+		if runs, _ := os.ReadFile(log); strings.Count(string(runs), "\n") != 1 {
+			t.Errorf("command ran %d times, want once", strings.Count(string(runs), "\n"))
+		}
+	})
+
+	t.Run("runs_with_c_locale", func(t *testing.T) {
+		t.Setenv("LC_ALL", "ja_JP.UTF-8")
+		tags, err := collect(t, map[string]VersionSpec{"loc": {Command: helper(0, "0s", "$LC_ALL"), Pattern: `locale (\S+)`}}, false)
+		if err != nil || tags["loc"] != "C" {
+			t.Errorf("tags = %v, err = %v, want LC_ALL=C", tags, err)
+		}
+	})
+
+	t.Run("missing_command_sets_no_tag", func(t *testing.T) {
+		tags, err := collect(t, map[string]VersionSpec{"x": {Command: []string{"polkadot-no-such-command", "-V"}}}, false)
+		if err != nil || len(tags) != 0 {
+			t.Errorf("tags = %v, err = %v, want none", tags, err)
+		}
+	})
+
+	t.Run("no_exec_requires_dry_run", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		root := t.TempDir()
+		config, _ := yaml.Marshal(map[string]any{
+			"entries":  []string{},
+			"versions": map[string]any{"tool": map[string]any{"command": helper(0, "0s", "1.0")}},
+		})
+		writeFile(t, filepath.Join(root, "polkadot.yml"), string(config))
+		app, err := NewApp(root, "", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.noExec = true
+		if err := app.Prepare(); err == nil || !strings.Contains(err.Error(), "-no-exec requires -n") {
+			t.Errorf("err = %v, want -no-exec requires -n", err)
+		}
+		app.dryRun = true
+		if err := app.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := app.tagMap["tool"]; ok {
+			t.Error("the version tag was set with -no-exec")
+		}
+		if _, err := os.Stat(log); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the command ran with -no-exec")
+		}
+	})
+
+	t.Run("no_exec_runs_nothing", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("POLKADOT_HELPER_LOG", log)
+		tags, err := collect(t, map[string]VersionSpec{"x": {Command: helper(0, "0s", "1.0")}}, true)
+		if err != nil || len(tags) != 0 {
+			t.Errorf("tags = %v, err = %v, want none", tags, err)
+		}
+		if _, err := os.Stat(log); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the command ran with -no-exec")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		spec VersionSpec
+		msg  string
+	}{
+		{"failing_command", VersionSpec{Command: helper(3, "0s", "broken")}, "broken"},
+		{"timeout", VersionSpec{Command: helper(0, "10s", "1.0"), Timeout: "200ms"}, "timed out"},
+		{"no_version", VersionSpec{Command: helper(0, "0s", "unknown")}, "no version"},
+		{"range_on_non_numeric", VersionSpec{Command: helper(0, "0s", "tmux 3.3a"), Pattern: `tmux (\S+)`, AtLeast: "3"}, "3.3a"},
+	} {
+		t.Run(tc.name+"_is_error", func(t *testing.T) {
+			_, err := collect(t, map[string]VersionSpec{"x": tc.spec}, false)
+			if err == nil || !strings.Contains(err.Error(), tc.msg) {
+				t.Errorf("err = %v, want one mentioning %q", err, tc.msg)
+			}
+		})
+		t.Run(tc.name+"_is_skipped_if_optional", func(t *testing.T) {
+			spec := tc.spec
+			spec.Optional = true
+			tags, err := collect(t, map[string]VersionSpec{"x": spec}, false)
+			if err != nil || len(tags) != 0 {
+				t.Errorf("tags = %v, err = %v, want none", tags, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		yml  string
+	}{
+		{"dotted_tag", "versions: {tmux.version: {command: [tmux, -V]}}\n"},
+		{"underscored_tag", "versions: {tmux_32: {command: [tmux, -V]}}\n"},
+		{"missing_command", "versions: {tmux: {at_least: '3.2'}}\n"},
+		{"string_command", "versions: {tmux: {command: tmux -V}}\n"},
+		{"invalid_pattern", "versions: {tmux: {command: [tmux, -V], pattern: '('}}\n"},
+		{"invalid_at_least", "versions: {tmux: {command: [tmux, -V], at_least: 3.x}}\n"},
+		{"invalid_timeout", "versions: {tmux: {command: [tmux, -V], timeout: 5}}\n"},
+		{"unknown_field", "versions: {tmux: {command: [tmux, -V], min: '3.2'}}\n"},
+	} {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "polkadot.yml"), tc.yml)
+			if _, err := NewApp(root, "", nil, nil); err == nil {
+				t.Errorf("expected error for %q", tc.yml)
+			}
+		})
+	}
+
+	t.Run("pipeline", func(t *testing.T) {
+		root := t.TempDir()
+		// A relative command path is resolved against the directory of polkadot.yml.
+		if err := os.MkdirAll(filepath.Join(root, "bin"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(os.Args[0], filepath.Join(root, "bin", "probe")); err != nil {
+			t.Skip(err)
+		}
+		probe := append([]string{"./bin/probe"}, helper(0, "0s", "tool 2.5.1")[1:]...)
+		comp := filepath.Join(root, "common")
+		out := filepath.Join(root, "out.conf")
+		writeFile(t, filepath.Join(root, "entry.yml"), "{'!tool3'}\n")
+		config, _ := yaml.Marshal(map[string]any{
+			"components": []string{"common"},
+			"versions": map[string]any{
+				"tool":   map[string]any{"command": probe},
+				"tool2":  map[string]any{"command": probe, "at_least": "2"},
+				"tool3":  map[string]any{"command": probe, "at_least": "2.5"},
+				"tool26": map[string]any{"command": probe, "at_least": "2.6"},
+			},
+		})
+		writeFile(t, filepath.Join(root, "polkadot.yml"), string(config))
+		writeFile(t, filepath.Join(comp, "paths.yml"), "tool: [{type: env, name: HOME}]\n")
+		writeFile(t, filepath.Join(comp, "rules.yml"), out+":\n  dir: dots\n  pat: \\.conf$\n")
+		writeFile(t, filepath.Join(comp, "dots", "a_tool2_gtp.conf"), "tool {{.tool}}{{if .tool26}} new{{end}}\n")
+		writeFile(t, filepath.Join(comp, "dots", "b_tool3.conf"), "rejected\n")
+
+		app, err := NewApp(root, "", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		// versions override paths.yml, and an entry can still reject a version tag.
+		content, _ := os.ReadFile(out)
+		if string(content) != "tool 2.5.1\n" {
+			t.Errorf("output = %q, want %q", content, "tool 2.5.1\n")
+		}
+	})
 }
 
 func TestCheckCommands(t *testing.T) {

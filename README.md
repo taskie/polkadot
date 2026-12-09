@@ -8,13 +8,16 @@ An application to generate dotfiles from https://github.com/taskie/dotfiles .
 ## Usage
 
 ```
-polkadot [-c <polkadot.yml>] [-n] [-d] [-raw] [-v] [-V] [<component-dir> ...]
+polkadot [-c <polkadot.yml>] [-n] [-d] [-no-exec] [-raw] [-v] [-V] [<component-dir> ...]
 ```
 
 - `-c` — path to a `polkadot.yml` config (default: `./polkadot.yml` if present).
 - `-n` — dry run; resolve everything but don't write any files.
 - `-d` — show a unified diff of each file that would change; with `-n`, nothing
   is written.
+- `-no-exec` — with `-n` (required), run no commands at all: the `versions`
+  commands of `polkadot.yml` are skipped and their tags stay unset. For looking
+  into dotfiles you do not trust yet, e.g. `polkadot -n -d -no-exec`.
 - `-raw` — concatenate fragments without normalizing newlines.
 - `-v` — verbose; show status headers, debug logs, and each target's sources.
 - `-V` — print the version and exit.
@@ -107,6 +110,8 @@ components:         # component dirs, later ones override earlier ones
     optional: true
 raw: false          # same as -raw
 check_commands: true  # run the check_command of rules (false: skip them)
+versions:           # tags from the versions of tools (see below)
+  tmux32: {command: [tmux, -V], at_least: "3.2"}
 ```
 
 ```sh
@@ -122,6 +127,39 @@ fragment is included only when every tag encoded in its filename
 string, as does a tag set to `""`, which still activates matching fragments.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full pipeline.
+
+#### `versions`
+
+`versions` in `polkadot.yml` sets tags from the versions of tools, so that a
+fragment can depend on one (`tmux.d/extended-keys_tmux32.conf`) without a
+runtime check such as `if-shell`:
+
+```yaml
+versions:
+  tmuxversion: {command: [tmux, -V]}                   # "3.4"
+  tmux32: {command: [tmux, -V], at_least: "3.2"}       # set only for >= 3.2
+  tmux2: {command: [tmux, -V], at_least: "2", below: "3"}
+  bash: {command: [bash, --version], pattern: 'version (\d+\.\d+)'}
+```
+
+- `command` is an argv run without a shell, with stdin from `/dev/null`,
+  `LC_ALL=C`, and a `timeout` (default `5s`). A bare name is looked up in
+  `PATH`; a path is relative to `polkadot.yml`. Each distinct command runs once
+  and is reported on stderr (`info: run ["tmux" "-V"] (LC_ALL=C)`). If the
+  command is not found, the tag is not set.
+- The version is the first group of `pattern`, or its whole match; by default
+  the first `\d+(\.\d+)+` in the output.
+- `at_least` / `below` set the tag only when the version is in that range,
+  compared as dot-separated numbers (`3.2` = `3.2.0` < `3.10`); the version must
+  then be such numbers, so capture only them (`'tmux (\d+(?:\.\d+)*)'` for
+  `tmux 3.3a`).
+- A failing command, a timeout, or no version in the output is an error,
+  unless `optional: true`.
+- The tag name must be letters and digits, to work as `{{.tmux32}}` and in file
+  names. These tags override `paths.yml`, and an entry can reject one
+  (`!tmux32`).
+- Only `polkadot.yml` can declare commands, not the component directories.
+  They run with `-n` too; use `-n -no-exec` to run none.
 
 ## License
 

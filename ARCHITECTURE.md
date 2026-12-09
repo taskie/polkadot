@@ -27,7 +27,7 @@ single `App` struct.
 ## Invocation
 
 ```
-polkadot [-c <polkadot.yml>] [-n] [-d] [-raw] [-v] [-V] [<component-dir> ...]
+polkadot [-c <polkadot.yml>] [-n] [-d] [-no-exec] [-raw] [-v] [-V] [<component-dir> ...]
 ```
 
 - `-c` — path to a `polkadot.yml` config. Defaults to `./polkadot.yml` if it
@@ -39,6 +39,11 @@ polkadot [-c <polkadot.yml>] [-n] [-d] [-raw] [-v] [-V] [<component-dir> ...]
   would change to stdout, after the target list; a new file is diffed against
   `/dev/null`. With `-n`, the files are rendered but not written, and neither
   directories nor `check_command` temporary files are created.
+- `-no-exec` — requires `-n` (checked in `Prepare`): skip the `versions`
+  commands (`CollectVersions`), whose tags stay unset with a notice on stderr.
+  As `check_command` only runs when writing, polkadot then runs no command and
+  writes nothing; a real run is refused because it would write files generated
+  with the version tags unset.
 - `-raw` — concatenate fragments verbatim (no newline normalization).
 - `-v` — verbose: status headers and debug logs (stderr), and each target's
   source fragments (stdout).
@@ -74,6 +79,8 @@ components:     # component dirs, in override order (same forms as entries)
     optional: true
 raw: false      # same as -raw
 check_commands: true  # run (or, false, skip) the check_command of rules
+versions:       # tag → VersionSpec, compiled into versionProbe by NewApp
+  tmux32: {command: [tmux, -V], at_least: "3.2"}
 ```
 
 Unknown keys are rejected (`Decoder.KnownFields(true)`, plus a manual key check
@@ -177,6 +184,21 @@ wins. Entry `type`s:
 - `file` / `dir` — `os.Stat` a path (with `~/` expansion) and check it is the
   right kind; value = absolute path.
 - `env` — value = `os.Getenv(name)`.
+
+**`versions`** (`CollectVersions`, only from the root `polkadot.yml`, so that a
+component cannot make polkadot run a command): each `versionProbe` runs its
+`command` (argv, no shell; a relative path is resolved against the config
+directory) with stdin from the null device, `LC_ALL=C`, a timeout (default 5s),
+and output cut at 64 KiB. Identical commands run once, and each run is reported
+on stderr even without `-v`, with the added environment (`versionCommandEnv`);
+they run with `-n` too, unless `-no-exec`. A
+command not found in `PATH` sets no tag. The version is the first group of
+`pattern` (default: the first `\d+(\.\d+)+`), and with `at_least` / `below` the
+tag is set only in that range (`parseVersion` / `compareVersions`:
+dot-separated numbers, missing parts are 0). A failure (exit status, timeout,
+no version, a non-numeric version with a range) is an error unless `optional`.
+Tag names are `[A-Za-z][A-Za-z0-9]*`, as they are used as `{{.tag}}` and in file
+names. The result overrides the `paths.yml` values.
 
 The collected map is then merged into `tagMap` along with the built-in
 `dotfiles` (the root path) and `gtp` tags, the `acceptedTags` are layered on top,

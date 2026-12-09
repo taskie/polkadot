@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"container/list"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/fatih/color"
 	"go.yaml.in/yaml/v3"
@@ -58,6 +60,7 @@ func run() error {
 	configFlag := flag.String("c", "", "path to "+configFileName+" (default: ./"+configFileName+" if it exists)")
 	dryRunFlag := flag.Bool("n", false, "performs a trial run")
 	diffFlag := flag.Bool("d", false, "shows a diff of each file that changes (with -n, without writing)")
+	noExecFlag := flag.Bool("no-exec", false, "with -n, runs no commands: those of `versions` in "+configFileName+" are skipped (their tags stay unset)")
 	rawFlag := flag.Bool("raw", false, "concatenate files without normalizing newlines")
 	verboseFlag := flag.Bool("v", false, "shows status headers, debug logs, and sources")
 	versionFlag := flag.Bool("V", false, "shows version info")
@@ -84,6 +87,7 @@ func run() error {
 	}
 	app.verbose = *verboseFlag
 	app.dryRun = *dryRunFlag
+	app.noExec = *noExecFlag
 	if *diffFlag {
 		app.diff = os.Stdout
 	}
@@ -138,10 +142,11 @@ func (tags *TagMap) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type Config struct {
-	Entries    []PathSpec `yaml:"entries"`
-	Tags       TagMap     `yaml:"tags"`
-	Components []PathSpec `yaml:"components"`
-	Raw        *bool      `yaml:"raw"`
+	Entries    []PathSpec             `yaml:"entries"`
+	Tags       TagMap                 `yaml:"tags"`
+	Components []PathSpec             `yaml:"components"`
+	Raw        *bool                  `yaml:"raw"`
+	Versions   map[string]VersionSpec `yaml:"versions"`
 	// CheckCommands runs (true) or skips (false) the check_command of rules;
 	// unset, a real run with such rules is refused.
 	CheckCommands *bool `yaml:"check_commands"`
@@ -205,6 +210,14 @@ func LoadConfig(path string) (*Config, error) {
 	for i := range config.Components {
 		config.Components[i].Path = resolve(config.Components[i].Path)
 	}
+	for tag, spec := range config.Versions {
+		// A bare command name is looked up in PATH; a path is relative to the config.
+		if len(spec.Command) > 0 && strings.ContainsAny(spec.Command[0], `/\`) {
+			spec.Command = slices.Clone(spec.Command)
+			spec.Command[0] = resolve(spec.Command[0])
+			config.Versions[tag] = spec
+		}
+	}
 	return &config, nil
 }
 
@@ -246,6 +259,11 @@ func NewApp(pwd string, configPath string, args []string, raw *bool) (*App, erro
 			app.rawConcat = *config.Raw
 		}
 		app.checkCommands = config.CheckCommands
+		probes, err := compileVersionProbes(config.Versions)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", configPath, err)
+		}
+		app.versionProbes = probes
 	}
 	if raw != nil {
 		app.rawConcat = *raw
@@ -266,7 +284,9 @@ type App struct {
 	verbose         bool
 	dryRun          bool      // render without writing
 	diff            io.Writer // if set, receives a diff of each file that changes
-	checkCommands   *bool     // check_commands of polkadot.yml
+	versionProbes   []versionProbe
+	noExec          bool  // do not run the commands of versionProbes; requires dryRun
+	checkCommands   *bool // check_commands of polkadot.yml
 	// Load
 	entryTags   TagMap
 	tagConf     map[string]TagMap
@@ -301,6 +321,12 @@ func (a *App) status(attr color.Attribute, msg string) {
 }
 
 func (a *App) Prepare() error {
+	// -no-exec is for looking into dotfiles without running or writing
+	// anything; a real run would write files with the version tags left unset.
+	// check_command never runs in a dry run, so nothing runs at all.
+	if a.noExec && !a.dryRun {
+		return errors.New("-no-exec requires -n")
+	}
 	if a.configPath != "" {
 		a.logf("config: %s\n", a.configPath)
 	}
@@ -344,6 +370,13 @@ func (a *App) Prepare() error {
 	tagMap, err := a.Collect()
 	if err != nil {
 		return err
+	}
+	versionTags, err := a.CollectVersions()
+	if err != nil {
+		return err
+	}
+	for tag, value := range versionTags {
+		tagMap[tag] = value
 	}
 	a.logf("collected tags: %+v\n", tagMap)
 	tagMap["dotfiles"] = a.dotfilesDirPath
@@ -593,6 +626,247 @@ func (a *App) Generate() error {
 	}
 	return nil
 }
+
+// Versions
+
+// VersionSpec is an entry of `versions` in polkadot.yml: a command whose output
+// gives the version of a tool. The tag is set to the version, only when it is
+// in the range [at_least, below) if they are given.
+type VersionSpec struct {
+	Command  []string `yaml:"command"`  // argv, run without a shell
+	Pattern  string   `yaml:"pattern"`  // the version is its first group, or the match
+	AtLeast  string   `yaml:"at_least"` // e.g. "3.2"
+	Below    string   `yaml:"below"`
+	Timeout  string   `yaml:"timeout"` // a Go duration; default 5s
+	Optional bool     `yaml:"optional"`
+}
+
+type versionProbe struct {
+	tag      string
+	command  []string
+	pattern  *regexp.Regexp
+	atLeast  []int // nil if unset
+	below    []int // nil if unset
+	timeout  time.Duration
+	optional bool
+}
+
+const (
+	defaultVersionTimeout = 5 * time.Second
+	maxVersionOutput      = 64 << 10
+	// versionCommandEnv is added to the environment of a version command, so
+	// that its output does not depend on the locale (bash prints "バージョン"
+	// instead of "version" in Japanese). It is shown when the command runs.
+	versionCommandEnv = "LC_ALL=C"
+)
+
+var (
+	// A version tag is used as `{{.tag}}` in templates and in file names,
+	// where `.` and `_` have their own meanings.
+	versionTagName        = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+	defaultVersionPattern = regexp.MustCompile(`\d+(?:\.\d+)+`)
+)
+
+func compileVersionProbes(specs map[string]VersionSpec) ([]versionProbe, error) {
+	tags := make([]string, 0, len(specs))
+	for tag := range specs {
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	probes := make([]versionProbe, 0, len(tags))
+	for _, tag := range tags {
+		spec := specs[tag]
+		probe := versionProbe{tag: tag, command: spec.Command, pattern: defaultVersionPattern,
+			timeout: defaultVersionTimeout, optional: spec.Optional}
+		if !versionTagName.MatchString(tag) {
+			return nil, fmt.Errorf("versions: %q: the tag must be letters and digits, starting with a letter", tag)
+		}
+		if len(spec.Command) == 0 || spec.Command[0] == "" {
+			return nil, fmt.Errorf("versions: %s: command is required", tag)
+		}
+		if spec.Pattern != "" {
+			pat, err := regexp.Compile(spec.Pattern)
+			if err != nil {
+				return nil, fmt.Errorf("versions: %s: invalid pattern %q: %w", tag, spec.Pattern, err)
+			}
+			probe.pattern = pat
+		}
+		for _, bound := range []struct {
+			name  string
+			value string
+			dst   *[]int
+		}{{"at_least", spec.AtLeast, &probe.atLeast}, {"below", spec.Below, &probe.below}} {
+			if bound.value == "" {
+				continue
+			}
+			v, err := parseVersion(bound.value)
+			if err != nil {
+				return nil, fmt.Errorf("versions: %s: %s: %w", tag, bound.name, err)
+			}
+			*bound.dst = v
+		}
+		if spec.Timeout != "" {
+			d, err := time.ParseDuration(spec.Timeout)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("versions: %s: invalid timeout %q", tag, spec.Timeout)
+			}
+			probe.timeout = d
+		}
+		probes = append(probes, probe)
+	}
+	return probes, nil
+}
+
+// parseVersion parses a version made of dot-separated numbers, such as "3.2".
+func parseVersion(s string) ([]int, error) {
+	parts := strings.Split(s, ".")
+	v := make([]int, len(parts))
+	for i, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 || strings.HasPrefix(part, "+") {
+			return nil, fmt.Errorf("%q is not a version of dot-separated numbers", s)
+		}
+		v[i] = n
+	}
+	return v, nil
+}
+
+// compareVersions compares two versions part by part; missing parts are 0, so
+// "3.2" equals "3.2.0".
+func compareVersions(a, b []int) int {
+	for i := 0; i < max(len(a), len(b)); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if c := cmp.Compare(x, y); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// CollectVersions runs the commands of `versions` in polkadot.yml and returns
+// the version tags. A command that is not found sets no tag. Each distinct
+// command runs once, and is reported on stderr even without -v.
+func (a *App) CollectVersions() (TagMap, error) {
+	tags := make(TagMap)
+	type result struct {
+		output string
+		err    error
+	}
+	results := make(map[string]result)
+	for _, probe := range a.versionProbes {
+		if a.noExec {
+			a.infof("%s: not running %q (-no-exec), tag left unset\n", probe.tag, probe.command)
+			continue
+		}
+		if _, err := exec.LookPath(probe.command[0]); err != nil {
+			a.logf("%s: %v, tag left unset\n", probe.tag, err)
+			continue
+		}
+		key := strings.Join(probe.command, "\x00")
+		res, ok := results[key]
+		if !ok {
+			a.infof("run %q (%s)\n", probe.command, versionCommandEnv)
+			res.output, res.err = runVersionCommand(probe.command, probe.timeout)
+			results[key] = res
+		}
+		version, inRange, err := probe.check(res.output, res.err)
+		switch {
+		case err != nil && probe.optional:
+			a.infof("%s: %v, tag left unset\n", probe.tag, err)
+		case err != nil:
+			return nil, fmt.Errorf("versions: %s: %q: %w", probe.tag, probe.command, err)
+		case !inRange:
+			a.logf("%s: version %s out of range, tag left unset\n", probe.tag, version)
+		default:
+			tags[probe.tag] = version
+		}
+	}
+	return tags, nil
+}
+
+// check extracts the version from the output of the probe's command (or its
+// error) and reports whether it is in the range [atLeast, below).
+func (probe versionProbe) check(output string, runErr error) (version string, inRange bool, err error) {
+	if runErr != nil {
+		return "", false, runErr
+	}
+	if version, err = extractVersion(probe.pattern, output); err != nil {
+		return "", false, err
+	}
+	if probe.atLeast == nil && probe.below == nil {
+		return version, true, nil
+	}
+	v, err := parseVersion(version)
+	if err != nil {
+		return "", false, err
+	}
+	inRange = (probe.atLeast == nil || compareVersions(v, probe.atLeast) >= 0) &&
+		(probe.below == nil || compareVersions(v, probe.below) < 0)
+	return version, inRange, nil
+}
+
+// runVersionCommand runs command without a shell, with stdin from the null
+// device and versionCommandEnv, and returns its stdout and stderr, cut at
+// maxVersionOutput.
+func runVersionCommand(command []string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd.Env = append(os.Environ(), versionCommandEnv)
+	output := &limitedBuffer{limit: maxVersionOutput}
+	cmd.Stdout = output
+	cmd.Stderr = output
+	// Do not wait long for children that keep the output open.
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("timed out after %v", timeout)
+	}
+	if err != nil {
+		msg := err.Error()
+		if trimmed := strings.TrimRight(output.String(), "\n"); trimmed != "" {
+			msg += "\n" + trimmed
+		}
+		return "", errors.New(msg)
+	}
+	return output.String(), nil
+}
+
+// extractVersion returns the first group of pattern in output, or the whole
+// match if it has no group.
+func extractVersion(pattern *regexp.Regexp, output string) (string, error) {
+	m := pattern.FindStringSubmatch(output)
+	if m == nil {
+		first, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
+		return "", fmt.Errorf("no version matching %q in the output %q", pattern, first)
+	}
+	if len(m) > 1 {
+		return m[1], nil
+	}
+	return m[0], nil
+}
+
+// limitedBuffer keeps the first limit bytes written to it and discards the
+// rest without failing, so that a verbose command is not killed by a broken pipe.
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
 
 // Collect
 
