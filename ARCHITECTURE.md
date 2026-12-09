@@ -196,7 +196,9 @@ configured subdirectory, keeping files whose name matches the rule's regexp.
 ### 5. Generate (`Generator`)
 
 For each `DotEntry`: expand `~/` in the target path, `mkdir -p` the parent
-directory, **concatenate all source fragments** in memory, and write the result
+directory, and **concatenate all source fragments** in memory. If the target
+already has exactly that content and mode, it is left alone (its mtime is kept
+and no `check_command` runs). Otherwise the result is written
 atomically (`writeFileAtomic`): a temporary file in the same directory gets the
 content and the rule's mode (default `0644`, applied exactly, also to existing
 files), then is renamed over the target. A failed write never leaves a partial

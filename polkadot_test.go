@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -648,7 +649,7 @@ func TestGenerator(t *testing.T) {
 }
 
 // TestHelperCheck is not a test: it is the check command run by
-// TestGeneratorCheck through the test binary. It fails when the file contains
+// TestGeneratorWrite through the test binary. It fails when the file contains
 // "bad" and records the file name it was given.
 func TestHelperCheck(t *testing.T) {
 	if os.Getenv("POLKADOT_HELPER_CHECK") != "1" {
@@ -681,7 +682,7 @@ func flagArgs() []string {
 	return nil
 }
 
-func TestGeneratorCheck(t *testing.T) {
+func TestGeneratorWrite(t *testing.T) {
 	t.Setenv("POLKADOT_HELPER_CHECK", "1")
 	helper := []string{os.Args[0], "-test.run=^TestHelperCheck$", "--"}
 	g := Generator{NormalizeJoin: true}
@@ -778,6 +779,32 @@ func TestGeneratorCheck(t *testing.T) {
 		}
 		if ents, _ := os.ReadDir(dir); len(ents) != 1 {
 			t.Errorf("leftover files: %v", ents)
+		}
+	})
+
+	t.Run("identical_file_is_left_alone", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "same\n")
+		old := time.Now().Add(-time.Hour).Truncate(time.Second)
+		os.Chtimes(out, old, old)
+		// The check would fail, so it must not run either.
+		if err := generate(t, out, "same\n", []string{"polkadot-no-such-command"}); err != nil {
+			t.Fatal(err)
+		}
+		if fi, _ := os.Stat(out); !fi.ModTime().Equal(old) {
+			t.Errorf("mtime = %v, want %v", fi.ModTime(), old)
+		}
+	})
+
+	t.Run("same_content_with_other_mode_is_rewritten", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out.conf")
+		writeFile(t, out, "same\n")
+		os.Chmod(out, 0600)
+		if err := generate(t, out, "same\n", nil); err != nil {
+			t.Fatal(err)
+		}
+		if fi, _ := os.Stat(out); fi.Mode().Perm() != 0644 {
+			t.Errorf("mode = %o, want %o", fi.Mode().Perm(), 0644)
 		}
 	})
 

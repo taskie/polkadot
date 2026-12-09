@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -1055,11 +1056,36 @@ func (g *Generator) Generate(dotEntry DotEntry, tagMap TagMap) error {
 	if err := g.concatDots(&buf, dotEntry.Sources, tagMap); err != nil {
 		return err
 	}
+	// Leave an identical file alone, so its mtime is kept and no check runs.
+	if sameFile(outFilePath, buf.Bytes(), os.FileMode(mode)) {
+		return nil
+	}
 	var verify func(string) error
 	if len(dotEntry.Target.CheckCommand) > 0 {
 		verify = func(tmpPath string) error { return runCheck(dotEntry.Target.CheckCommand, tmpPath) }
 	}
 	return writeFileAtomic(outFilePath, buf.Bytes(), os.FileMode(mode), verify)
+}
+
+// sameMode reports whether a file with mode current already has the
+// permissions want, as far as the OS keeps them: on Windows, os.Chmod only
+// sets the read-only attribute from the owner-writable bit.
+func sameMode(current, want os.FileMode) bool {
+	if runtime.GOOS == "windows" {
+		return current&0200 == want&0200
+	}
+	return current.Perm() == want.Perm()
+}
+
+// sameFile reports whether path, following symlinks, is a regular file that
+// already has exactly content and mode.
+func sameFile(path string, content []byte, mode os.FileMode) bool {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || !sameMode(fi.Mode(), mode) {
+		return false
+	}
+	current, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(current, content)
 }
 
 // runCheck runs the check_command of a rule, an argv run without a shell, on
