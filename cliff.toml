@@ -1,0 +1,61 @@
+# https://git-cliff.org/docs/configuration
+#   git cliff -o CHANGELOG.md               # regenerate
+#   git cliff --tag v0.2.0 -o CHANGELOG.md  # before tagging a release
+#   git cliff --latest --strip all          # release notes (without the footer)
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to this project are documented in this file.
+It is generated from the commit history by [git-cliff](https://git-cliff.org).
+"""
+body = """
+{% if version -%}
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else -%}
+## [Unreleased]
+{% endif -%}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags }}
+{% for commit in commits %}
+- {% if commit.breaking %}**BREAKING** {% endif %}{{ commit.message | upper_first }} ({{ commit.id | truncate(length=7, end="") }})
+{%- endfor %}
+{% endfor %}
+"""
+# Early releases (skip_tags below), summarized by hand.
+footer = """
+
+## [0.1.0] - 2024-01-02
+
+- **BREAKING** `paths.yml` takes a list of candidates per tag; add the `file` and `dir` types.
+- Support double negation (`!!tag`) in tags and `mode` in `rules.yml`.
+
+## [0.0.3] - 2021-12-01
+
+- Add the `env` type to `paths.yml`; build with Go modules and release with GoReleaser.
+
+## [0.0.2a] - 2017-02-02
+
+- Use the current directory as the dotfiles root and add `-V`.
+
+## [0.0.1] - 2017-02-02
+
+- Initial release: generate dotfiles by concatenating tag-gated fragments."""
+# Blank line between releases, but not at the end of the file.
+trim = false
+postprocessors = [{ pattern = '\n+\z', replace = "\n" }]
+
+[git]
+conventional_commits = true
+filter_unconventional = false # keep unconventional commits under "Other"
+skip_tags = '^v0\.(0\.|1\.0$)' # summarized in the footer
+commit_preprocessors = [{ pattern = 'slices\.Contain$', replace = "slices.Contains" }] # typo in 2a45f0f
+# <!-- n --> orders the groups and is stripped by `striptags`.
+commit_parsers = [
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
+  { message = "^refactor", group = "<!-- 2 -->Refactor" },
+  { message = "^(docs|test|ci|chore|build|style)", skip = true },
+  { message = ".*", group = "<!-- 9 -->Other" },
+]
