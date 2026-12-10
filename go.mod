@@ -1,6 +1,6 @@
 module github.com/taskie/polkadot
 
-go 1.21
+go 1.27
 
 require (
 	github.com/fatih/color v1.16.0

@@ -14,7 +14,7 @@ single `App` struct.
 
 ## At a glance
 
-- **Language / module:** Go (`module github.com/taskie/polkadot`, Go 1.21).
+- **Language / module:** Go (`module github.com/taskie/polkadot`, Go 1.27).
 - **Dependencies:** `go.yaml.in/yaml/v3` (config parsing), `github.com/fatih/color`
   (colored progress output). Everything else is the standard library.
 - **Entry point:** `main()` → `run()` in `polkadot.go`.
