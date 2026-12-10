@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -375,15 +376,11 @@ func (a *App) Prepare() error {
 	if err != nil {
 		return err
 	}
-	for tag, value := range versionTags {
-		tagMap[tag] = value
-	}
+	maps.Copy(tagMap, versionTags)
 	a.logf("collected tags: %+v\n", tagMap)
 	tagMap["dotfiles"] = a.dotfilesDirPath
 	tagMap["gtp"] = "gtp"
-	for tag, value := range acceptedTags {
-		tagMap[tag] = value
-	}
+	maps.Copy(tagMap, acceptedTags)
 	for tag := range rejectedTags {
 		delete(tagMap, tag)
 	}
@@ -469,13 +466,9 @@ func (a *App) LoadEntry() (TagMap, error) {
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range subProps {
-			props[k] = v // overwrite
-		}
+		maps.Copy(props, subProps) // overwrite
 	}
-	for k, v := range a.inlineTags {
-		props[k] = v // overwrite
-	}
+	maps.Copy(props, a.inlineTags) // overwrite
 	return props, nil
 }
 
@@ -499,9 +492,7 @@ func (a *App) Collect() (TagMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("collect %s: %w", confPath, err)
 		}
-		for key, value := range subProps {
-			props[key] = value
-		}
+		maps.Copy(props, subProps)
 	}
 	return props, nil
 }
@@ -518,9 +509,7 @@ func (a *App) LoadTags() (map[string]TagMap, error) {
 		if err != nil {
 			return nil, err
 		}
-		for tag, children := range tagConfMap {
-			propsDef[tag] = children // overwrite
-		}
+		maps.Copy(propsDef, tagConfMap) // overwrite
 	}
 	return propsDef, nil
 }
@@ -668,13 +657,8 @@ var (
 )
 
 func compileVersionProbes(specs map[string]VersionSpec) ([]versionProbe, error) {
-	tags := make([]string, 0, len(specs))
-	for tag := range specs {
-		tags = append(tags, tag)
-	}
-	slices.Sort(tags)
-	probes := make([]versionProbe, 0, len(tags))
-	for _, tag := range tags {
+	probes := make([]versionProbe, 0, len(specs))
+	for _, tag := range slices.Sorted(maps.Keys(specs)) {
 		spec := specs[tag]
 		probe := versionProbe{tag: tag, command: spec.Command, pattern: defaultVersionPattern,
 			timeout: defaultVersionTimeout, optional: spec.Optional}
@@ -734,7 +718,7 @@ func parseVersion(s string) ([]int, error) {
 // compareVersions compares two versions part by part; missing parts are 0, so
 // "3.2" equals "3.2.0".
 func compareVersions(a, b []int) int {
-	for i := 0; i < max(len(a), len(b)); i++ {
+	for i := range max(len(a), len(b)) {
 		var x, y int
 		if i < len(a) {
 			x = a[i]
@@ -1197,13 +1181,7 @@ func removeDuplicatedDotSource(sources []DotSource) []DotSource {
 }
 
 func mergeSourceArrayMap(sourceArrayMap map[string][]DotSource) (sources []DotSource) {
-	var names []string
-	for name := range sourceArrayMap {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(sourceArrayMap)) {
 		sourceArray := sourceArrayMap[name]
 		sources = append(sources, sourceArray...)
 	}
@@ -1468,14 +1446,8 @@ type diffOp struct {
 // splitLines splits b after each newline; the last line may lack one.
 func splitLines(b []byte) []string {
 	var lines []string
-	for len(b) > 0 {
-		i := bytes.IndexByte(b, '\n')
-		if i < 0 {
-			lines = append(lines, string(b))
-			break
-		}
-		lines = append(lines, string(b[:i+1]))
-		b = b[i+1:]
+	for line := range bytes.Lines(b) {
+		lines = append(lines, string(line))
 	}
 	return lines
 }
